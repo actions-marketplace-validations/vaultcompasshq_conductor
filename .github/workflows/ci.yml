@@ -10,6 +10,12 @@ on:
   push:
     branches: [main]
 
+# A new push to the same pull request stops the run for the push before it.
+# Every other run has a group of its own, so none is cancelled or replaced.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -47,15 +53,18 @@ jobs:
         echo "Checked $count commit(s) for bot co-author trailers; none found."
 
     - name: Checkout code
-      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 22.x
+        check-latest: true
         cache: 'pnpm'
 
     - name: Install dependencies
@@ -72,3 +81,71 @@ jobs:
 
     - name: Run tests
       run: pnpm test
+
+  # Issue 274: the hook's group rule on a real Mac. The runner account is in
+  # admin (gid 80), so Darwin's admission case can run, against BSD find; the
+  # ubuntu job skips that case. Only tests/init.test.ts runs here.
+  hook-darwin-group:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Setup pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 22.x
+        check-latest: true
+        cache: 'pnpm'
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Build
+      run: pnpm build
+
+    - name: Run the hook tests, requiring the Darwin admission case
+      env:
+        # A Darwin admission case that would be skipped fails instead.
+        CONDUCTOR_REQUIRE_DARWIN_GROUP_CASE: '1'
+      run: pnpm run test --verbose --runTestsByPath tests/init.test.ts
+
+  # Issue 247, end to end on a real Ubuntu 24.04: umask 0002, an npm global
+  # install into a custom prefix in the home directory, init --hook, and a
+  # commit from a shell whose PATH lacks the prefix, for this checkout and,
+  # as a control, for the last release without the fix. It installs the
+  # gates and the control release from the npm registry, so a registry
+  # outage fails it. See scripts/e2e-npm-prefix-umask.sh.
+  e2e-npm-prefix-umask:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Setup pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 22.x
+        check-latest: true
+        cache: 'pnpm'
+
+    - name: npm prefix under umask 0002, then a commit with a bare PATH
+      env:
+        # Adds the account nobody to the runner's primary group for the last
+        # case, and removes it again; the runner is thrown away after the job.
+        E2E_247_SHARED_GROUP: '1'
+      run: bash scripts/e2e-npm-prefix-umask.sh

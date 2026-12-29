@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import os from 'node:os';
 import path from 'node:path';
 
-import { CANDIDATES, nodeModulesCandidate, resolveGateBinary } from '../src/resolve.js';
+import { CANDIDATES, commandIsGateProgram, nodeModulesCandidate, resolveGateBinary } from '../src/resolve.js';
 import type { GatePolicy } from '../src/policy.js';
 
 const temps: string[] = [];
@@ -240,6 +240,16 @@ describe('candidate table', () => {
     expect(CANDIDATES['dep-guard'].map((candidate) => candidate.name)).toEqual(['dep-guard']);
     expect(CANDIDATES['vault-guard'].map((candidate) => candidate.name)).toEqual(['vault-guard']);
   });
+
+  it('resolves each external tool under its one name, with the subcommand it scans with', () => {
+    expect(CANDIDATES.gitleaks).toEqual([{ name: 'gitleaks', prefix: ['git'], versionSafe: true }]);
+    expect(CANDIDATES['osv-scanner']).toEqual([
+      { name: 'osv-scanner', prefix: ['scan', 'source'], versionSafe: true },
+    ]);
+    expect(Object.keys(CANDIDATES).sort()).toEqual(
+      ['dep-guard', 'gitleaks', 'intent-guard', 'osv-scanner', 'vault-guard']
+    );
+  });
 });
 
 /**
@@ -359,5 +369,217 @@ describe('naming the candidate a pull-request run skipped', () => {
         repo
       )
     ).toBeNull();
+  });
+});
+
+/**
+ * An interpreter `command:` with the gate script in `args:` (audit
+ * 2026-10-27). The probe asks the script (N4), and every path the args name
+ * is carried for the pull-request program check (B1).
+ */
+describe('an interpreter command with the gate script in args', () => {
+  function scriptRepo(): { repo: string; script: string } {
+    const repo = tempDir();
+    const script = path.join(repo, 'tools', 'vg', 'run.mjs');
+    mkdirSync(path.dirname(script), { recursive: true });
+    writeFileSync(script, '// the gate script\n');
+    writeFileSync(path.join(repo, 'tools', 'vg', 'cfg.json'), '{}\n');
+    writeFileSync(path.join(repo, 'tools', 'vg', 'legacy.js'), '// extension-less spelling\n');
+    // A directory named like a subcommand, which must never count as a path.
+    mkdirSync(path.join(repo, 'scan'), { recursive: true });
+    return { repo, script };
+  }
+  const secrets = (args: string[], command = process.execPath): GatePolicy =>
+    gate({ role: 'secrets', product: 'vault-guard', command, args });
+
+  it('asks the script for its version, keeping the args before it and dropping the ones after', () => {
+    const { repo, script } = scriptRepo();
+    for (const [args, argv] of [
+      [['tools/vg/run.mjs', 'scan'], ['tools/vg/run.mjs', '--version']],
+      [[script, 'scan'], [script, '--version']],
+      [['--no-warnings', 'tools/vg/run.mjs', 'scan'], ['--no-warnings', 'tools/vg/run.mjs', '--version']],
+      // Fix round, N4: a directory, an extension-less name and an interpreter
+      // `scan` (scan/ exists here) are probed as written, the way the
+      // interpreter will resolve them for the scan.
+      [['tools/vg', 'scan'], ['tools/vg', '--version']],
+      [['tools/vg/legacy', 'scan'], ['tools/vg/legacy', '--version']],
+      [['scan'], ['scan', '--version']],
+    ] as Array<[string[], string[]]>) {
+      const resolved = resolveGateBinary(secrets(args), repo, tempDir());
+      expect([args, resolved?.versionProbe]).toEqual([args, { command: process.execPath, argv }]);
+    }
+  });
+
+  it('keeps the plain probe when no args entry names anything, or when the command is itself a gate name', () => {
+    const { repo } = scriptRepo();
+    expect(resolveGateBinary(secrets(['--json', 'nowhere']), repo, tempDir())?.versionProbe).toEqual({
+      command: process.execPath,
+      argv: ['--version'],
+    });
+    // A file after a subcommand is the gate's own argument, never a script
+    // to probe through: probing `check tools/vg/cfg.json --version` would run
+    // a check.
+    expect(resolveGateBinary(secrets(['check', 'tools/vg/cfg.json']), repo, tempDir())?.versionProbe).toEqual({
+      command: process.execPath,
+      argv: ['--version'],
+    });
+    const gateNamed = shim(tempDir(), 'vault-guard');
+    expect(resolveGateBinary(secrets(['scan', 'tools/vg/cfg.json'], gateNamed), repo, tempDir())?.versionProbe).toEqual({
+      command: gateNamed,
+      argv: ['--version'],
+    });
+  });
+
+  it('carries every path an interpreter could load for the args, and nothing for options or missing paths', () => {
+    const { repo, script } = scriptRepo();
+    const outside = path.join(tempDir(), 'outside.mjs');
+    writeFileSync(outside, '//\n');
+    const resolved = resolveGateBinary(
+      secrets([
+        'tools/vg/run.mjs',
+        script,
+        '--config=tools/vg/cfg.json',
+        '--json',
+        '-r',
+        'scan',
+        'tools/vg/legacy',
+        'tools/vg',
+        '.',
+        outside,
+        'tools/vg/missing.mjs',
+        'nowhere',
+        '--flag=',
+      ]),
+      repo,
+      tempDir()
+    );
+    expect(resolved?.argumentPaths).toEqual([
+      script,
+      script,
+      path.join(repo, 'tools', 'vg', 'cfg.json'),
+      // An interpreter has no subcommands: `scan` names the scan/ directory.
+      path.join(repo, 'scan'),
+      path.join(repo, 'tools', 'vg', 'legacy.js'),
+      path.join(repo, 'tools', 'vg'),
+      repo,
+      outside,
+    ]);
+  });
+
+  it('lists the entry and every loadable sibling of it, slash or not (fix round, MB1 and MB2)', () => {
+    const { repo } = scriptRepo();
+    for (const extension of ['.js', '.mjs', '.cjs', '.json', '.node']) {
+      writeFileSync(path.join(repo, 'tools', `vg${extension}`), '//\n');
+    }
+    writeFileSync(path.join(repo, 'run.js'), '//\n');
+    const resolved = resolveGateBinary(secrets(['tools/vg', 'run']), repo, tempDir());
+    expect(resolved?.argumentPaths).toEqual([
+      path.join(repo, 'tools', 'vg'),
+      ...['.js', '.mjs', '.cjs', '.json', '.node'].map((extension) => path.join(repo, 'tools', `vg${extension}`)),
+      path.join(repo, 'run.js'),
+    ]);
+  });
+
+  it('exempts the product subcommands only when the command is the gate program itself (fix round, MB3)', () => {
+    const { repo } = scriptRepo();
+    const gateNamed = shim(tempDir(), 'vault-guard');
+    expect(resolveGateBinary(secrets(['scan'], gateNamed), repo, tempDir())?.argumentPaths).toEqual([]);
+    expect(resolveGateBinary(secrets(['scan']), repo, tempDir())?.argumentPaths).toEqual([path.join(repo, 'scan')]);
+    expect(commandIsGateProgram(secrets([], gateNamed))).toBe(true);
+    expect(commandIsGateProgram(secrets([]))).toBe(false);
+    // Audit 2026-10-28, MB1: a non-executable `.js` whose name is not a gate
+    // name is a dispatcher like any other, so its `scan` is a path. Only the
+    // name decides; a gate-named script still matches by name.
+    const script = path.join(tempDir(), 'my-build.js');
+    writeFileSync(script, '// not executable\n');
+    expect(commandIsGateProgram(secrets([], script))).toBe(false);
+    expect(resolveGateBinary(secrets(['scan'], script), repo, tempDir())?.argumentPaths).toEqual([path.join(repo, 'scan')]);
+    const gateNamedScript = path.join(tempDir(), 'vault-guard.js');
+    writeFileSync(gateNamedScript, '// not executable\n');
+    expect(commandIsGateProgram(secrets([], gateNamedScript))).toBe(true);
+  });
+
+  it('reads the args of a command that is the gate itself as data, by position, whatever is on disk (audit 2026-10-28, N1 and review B1)', () => {
+    const { repo } = scriptRepo();
+    writeFileSync(path.join(repo, 'tools', 'vg', 'rules.js'), '// a sibling an interpreter would take\n');
+    const outside = path.join(tempDir(), 'outside.json');
+    const gateNamed = shim(tempDir(), 'vault-guard');
+    const at = (relative: string) => path.join(repo, relative);
+    const resolved = resolveGateBinary(
+      secrets(
+        [
+          'scan',
+          '--config=.gitleaks.toml',
+          'tools/vg/cfg.json',
+          'tools/vg/rules',
+          'tools/vg',
+          '.',
+          '--corpus-dir',
+          'corpus',
+          '--json',
+          '--fail-on=high',
+          '-ctools/vg/cfg.json',
+          '-v',
+          outside,
+          'nowhere',
+        ],
+        gateNamed
+      ),
+      repo,
+      tempDir()
+    );
+    expect(resolved?.argumentPaths).toEqual([]);
+    // Listed by POSITION, never by what the head's disk holds: whether a
+    // path is a file, a directory or absent is decided later, from the base
+    // tree (refuseHeadControlledData). A word after an option written with
+    // no `=` is that option's value; a joined short option is read for the
+    // rest of the word.
+    expect(resolved?.dataArguments).toEqual([
+      { path: at('.gitleaks.toml'), positional: false, entry: '--config=.gitleaks.toml' },
+      { path: at('tools/vg/cfg.json'), positional: true, entry: 'tools/vg/cfg.json' },
+      { path: at('tools/vg/rules'), positional: true, entry: 'tools/vg/rules' },
+      { path: at('tools/vg'), positional: true, entry: 'tools/vg' },
+      { path: repo, positional: true, entry: '.' },
+      { path: at('corpus'), positional: false, entry: 'corpus' },
+      { path: at('high'), positional: false, entry: '--fail-on=high' },
+      { path: at('tools/vg/cfg.json'), positional: false, entry: '-ctools/vg/cfg.json' },
+      { path: outside, positional: false, entry: outside },
+      { path: at('nowhere'), positional: true, entry: 'nowhere' },
+    ]);
+    // An interpreter's args are never data: they stay code.
+    expect(resolveGateBinary(secrets(['--config=.gitleaks.toml']), repo, tempDir())?.dataArguments).toEqual([]);
+    // The product's own subcommand words name nothing, even where a FILE of
+    // that name exists (osv-scanner's `source`).
+    writeFileSync(path.join(repo, 'source'), 'a file named like a subcommand\n');
+    const osv = shim(tempDir(), 'osv-scanner');
+    expect(
+      resolveGateBinary(gate({ role: 'vulnerabilities', product: 'osv-scanner', command: osv, args: ['scan', 'source'] }), repo, tempDir())
+        ?.dataArguments
+    ).toEqual([]);
+  });
+
+  it('keeps the code rule for an args entry with a code extension, even under a gate-named command (review N-e)', () => {
+    const { repo } = scriptRepo();
+    writeFileSync(path.join(repo, 'tools', 'vg', 'filter.js'), '//\n');
+    const gateNamedScript = path.join(tempDir(), 'vault-guard.js');
+    writeFileSync(gateNamedScript, '// a dispatcher named like the gate\n');
+    const resolved = resolveGateBinary(
+      secrets(['tools/vg/legacy.js', '--hook=tools/vg/run.mjs', '--config=tools/vg/cfg.json'], gateNamedScript),
+      repo,
+      tempDir()
+    );
+    // The full interpreter candidate set for the code entries.
+    expect(resolved?.argumentPaths).toEqual([path.join(repo, 'tools', 'vg', 'legacy.js'), path.join(repo, 'tools', 'vg', 'run.mjs')]);
+    expect(resolved?.dataArguments).toEqual([
+      { path: path.join(repo, 'tools', 'vg', 'cfg.json'), positional: false, entry: '--config=tools/vg/cfg.json' },
+    ]);
+  });
+
+  it('carries nothing when resolution found the gate itself, whatever its prefix names', () => {
+    const repo = tempDir();
+    mkdirSync(path.join(repo, 'scan'), { recursive: true });
+    const binDir = tempDir();
+    shim(binDir, 'vault-guard');
+    expect(resolveGateBinary(gate({ role: 'secrets', product: 'vault-guard' }), repo, binDir)?.argumentPaths).toEqual([]);
   });
 });

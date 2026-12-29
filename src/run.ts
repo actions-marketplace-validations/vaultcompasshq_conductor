@@ -1,24 +1,39 @@
 // One run across every enabled gate.
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { type Finding, compareFindings } from './envelope.js';
-import { EXIT_COULD_NOT_RUN, composeExitCode } from './exit-codes.js';
+import { EXIT_BLOCKED, EXIT_COULD_NOT_RUN, EXIT_OK, composeExitCode, gateExitBlocks } from './exit-codes.js';
+import { type ExistingFindings, collectExistingFindings } from './existing-findings.js';
 import {
   type GateOutcome,
+  type RunGateOptions,
+  cleanOutputLine,
+  expectedVersionBeforePreparation,
   gateProgramRefused,
   preparationFailed,
+  preparationTimedOut,
   refuseHeadControlledBinary,
+  resolveTimeLimit,
   runGate,
 } from './gate-runner.js';
 import { resolveBaseRef } from './intent-base.js';
+import type { SelectionMiss } from './intent-spec.js';
 import {
+  type ContractSource,
   type IntentPreparation,
-  frozenNativeContractPath,
+  nativeContractSource,
   prepareIntent,
 } from './intent-prepare.js';
 import type { GatePolicy, GateRole, GateStage, Policy, Product } from './policy.js';
-import { GATE_ROLES, enabledGates, runsAtStage } from './policy.js';
+import { GATE_ROLES, enabledGates, renderOptionFlags, runsAtStage } from './policy.js';
+import { profileFor } from './products.js';
 import { ResolveError, resolveGateBinary } from './resolve.js';
 import { POLICY_PROPOSAL_LINE } from './trust-base.js';
+import type { PolicyKeyChange } from './policy-diff.js';
+import { policyChangeLine } from './policy-diff.js';
 
 /**
  * An enabled gate the stage filter held back.
@@ -53,6 +68,25 @@ export interface ExcludedGate {
 }
 
 /**
+ * An enabled gate skipped because the head tree equals the trust base's tree
+ * (issue #69).
+ *
+ * Only reachable when `RunTrustBase.treeUnchanged` is true, which itself only
+ * happens on the one accepted equal-tree shape (see trust-base.ts): a merge
+ * commit whose first parent is the base. In that shape a tree-reading gate
+ * has nothing to judge that the base ref did not already judge, so it is
+ * recorded here rather than run, exactly the way DeferredGate and
+ * ExcludedGate record a gate that did not run rather than reporting it as
+ * clean. NOT a GateOutcome, for the same reason those two are not one: no
+ * binary was looked for, nothing was spawned, and there is no exit code to
+ * report.
+ */
+export interface TreeUnchangedGate {
+  role: GateRole;
+  product: Product;
+}
+
+/**
  * An enabled gate that had nothing to check.
  *
  * Two things produce this today, both of them an intent gate with no frozen
@@ -72,8 +106,15 @@ export interface ExcludedGate {
 export interface SkippedGate {
   role: GateRole;
   product: Product;
-  reason: 'no-contract' | 'contract-waived';
+  /**
+   * `spec-ambiguous` is the third: two or more specs matched the branch name
+   * equally, so the convention chose none. Advisory exactly like the other
+   * two, and for the same reason.
+   */
+  reason: 'no-contract' | 'contract-waived' | 'spec-ambiguous';
   detail: string;
+  /** What the branch-name convention said, for the SARIF details bag. */
+  selection?: SelectionMiss;
 }
 
 /**
@@ -105,11 +146,20 @@ export interface ControlProposal {
  * the policy file at the base ref with the one at the head commit. It is
  * reported and never acted on: the base ref's policy is the one that ran.
  */
-export interface RunTrustBase {
+export interface RunTrustBase extends BaseTipForDisplay {
   /** The ref the umbrella took its own policy from. */
   ref: string;
   /** Whether the head commit's own policy file differs from that one. */
   policyChanged: boolean;
+  /**
+   * The keys that differ, when `policyChanged` is true: one entry per key,
+   * computed from the parsed base and head files before any CLI override.
+   * Empty or absent on a changed policy means no effective key differs (a
+   * default spelled out, or the YAML reordered), and the report falls back to
+   * the one-line POLICY_PROPOSAL_LINE. A head whose keys are not known is not
+   * an empty list: it is the single not-known entry.
+   */
+  policyChanges?: PolicyKeyChange[];
   /**
    * Why this ref could not be used at all, or null when it was.
    *
@@ -125,18 +175,83 @@ export interface RunTrustBase {
    * depth 1 and so carries no base ref.
    */
   refusal: string | null;
+  /**
+   * Whether HEAD's tree is byte-identical to this ref's tree, on a run that
+   * was not refused (issue #69).
+   *
+   * OPTIONAL, and read as false wherever absent, rather than a required
+   * field: most `RunTrustBase` values in this codebase's own tests are built
+   * by hand for a run where the trees plainly differ, and a required field
+   * would be a mechanical edit to every one of them for a fact that is false
+   * in all of them. The one place this is actually computed is `policyForRun`
+   * in cli.ts, which calls `headTreeEqualsBase` (trust-base.ts) right after
+   * `refuseTrustBaseRef` returns null, on the one shape that check accepts
+   * despite an identical tree. `runAll` reads it to decide which enabled
+   * gates run: every gate whose profile says `readsHistory` runs as usual,
+   * and every other enabled gate is recorded in `RunResult.treeUnchanged`
+   * instead of being spawned.
+   */
+  treeUnchanged?: boolean;
+  /**
+   * True on the refusal for a pull-request job that gave no trust base at
+   * all (GITHUB_ACTIONS and GITHUB_BASE_REF set, no --trust-base). `ref` is
+   * then empty, and the reports say no trust base was given and no rules
+   * were read, rather than naming a ref.
+   */
+  notGiven?: boolean;
+  /**
+   * Set when this run's policy is the one the pull request ADDS, because the
+   * trust base has none (issue 101): `enabled`, `stage` and `enforce` from
+   * the HEAD blob, everything else the product default. Only
+   * `src/cli.ts#policyForRun` sets it, and only after
+   * `src/adoption-proposal.ts#refuseAdoptionProposal` returned null. Every
+   * pull-request protection still keys on the trust base being present, not
+   * on this. What this changes is the exit code (`asProposal`) and the words.
+   */
+  proposal?: { reason: 'no-policy-on-base' };
+  /**
+   * True on a refusal where neither the trust base nor HEAD has a policy
+   * file: the workflow is there and nothing can be checked until a policy
+   * is. The reports add one fixed line saying so.
+   */
+  noPolicy?: boolean;
+  /**
+   * True when the trust base has a policy and HEAD has no policy file: this
+   * pull request deletes it. The run is the ordinary one under the base's
+   * rules; the reports add one fixed line saying what merging it does.
+   */
+  policyRemoved?: boolean;
+}
+
+/**
+ * A gate the policy file declares with `enabled: false`. Listed so an adopter
+ * sees what is off; it is not a GateOutcome, nothing was looked for or run.
+ */
+export interface DisabledGate {
+  role: GateRole;
+  product: Product;
 }
 
 export interface RunResult {
   schemaVersion: 1;
   generatedAt: string;
   gates: GateOutcome[];
+  /**
+   * Gates the policy file declares with `enabled: false`. A gate the --gate
+   * flag left out is in `excluded` instead. Absent counts as none.
+   */
+  disabled?: DisabledGate[];
   /** Enabled gates the requested stage held back. Empty with no --stage. */
   deferred: DeferredGate[];
   /** Enabled gates that ran at this stage and found nothing to check. */
   skipped: SkippedGate[];
   /** Gates the --gate flag left out. Empty with no --gate. */
   excluded: ExcludedGate[];
+  /**
+   * Enabled gates skipped because the head tree equals the trust base's tree
+   * (issue #69). Always empty outside that one shape.
+   */
+  treeUnchanged: TreeUnchangedGate[];
   /**
    * Every finding, flat across products, ordered blocking-first. Which gate
    * produced a finding is IN the finding rather than in the structure, so a
@@ -157,12 +272,63 @@ export interface RunResult {
     bySeverity: Record<string, number>;
   };
   exitCode: number;
+  /**
+   * Facts for the "existing findings" message: present only on a run with no
+   * trust base where the history or vulnerabilities gate blocked. WORDS ONLY:
+   * computed after `exitCode` and `summary` are fixed, read by the text
+   * report, and never read back by anything that decides a verdict.
+   */
+  existingFindings?: ExistingFindings;
+  /**
+   * The preview under the proposed rules: the roles whose `enabled` or
+   * `stage` the pull request changes, run once more under those keys. It
+   * decides nothing: computed after every field above is fixed, and never
+   * read back by any of them. Absent, not empty, when the run was not asked
+   * for one.
+   */
+  preview?: RunPreview;
+}
+
+/** The whole preview's hard deadline (spec 5.2, finding 2). */
+export const PREVIEW_BUDGET_MS = 300_000;
+
+/** A preview role that did not run, and why: the run's --stage, enabled: false, or --gate. */
+export interface PreviewSkipped {
+  role: GateRole;
+  product: Product;
+  reason: 'stage' | 'disabled' | 'excluded';
+}
+
+/** What the preview under the proposed rules did. */
+export interface RunPreview {
+  gates: GateOutcome[];
+  /** Every preview finding, ordered as the primary run's are. */
+  findings: Finding[];
+  skipped: PreviewSkipped[];
+  /** The intent role, when enabled: the preview never prepares it (finding 9). */
+  deferred: GateRole[];
+  /** The gate reached with no budget left, and every gate after it. */
+  overBudget: GateRole[];
+  /** The preview threw: its message, cleaned and cut to 200 characters. */
+  threw: string | null;
 }
 
 export interface RunOptions {
   repoRoot: string;
+  /**
+   * A test hook: replaces the collection of the existing-findings facts, so a
+   * test can inject a throw or switch the collection off. No CLI path sets it.
+   */
+  existingFindingsCollector?: (
+    outcomes: readonly GateOutcome[],
+    repoRoot: string
+  ) => ExistingFindings | null;
   staged: boolean;
   pathValue: string;
+  /**
+   * A test hook: every gate's time limit, outranking the policy. No CLI path
+   * sets it; `resolveTimeLimit` (src/gate-runner.ts) decides the limit.
+   */
   timeoutMs?: number;
   /**
    * Which stopping point this run is. Absent means every enabled gate runs,
@@ -200,20 +366,35 @@ export interface RunOptions {
    * IntentPrepareOptions.tempRoot.
    */
   tempRoot?: string;
+  /**
+   * The preview under the proposed rules, run after the primary result is
+   * fixed. Its policy is built by the caller (`previewPolicy`, which takes
+   * only `enabled`, `stage` and `enforce` from the head). Absent means no
+   * preview, which is every run without --preview.
+   */
+  preview?: { policy: Policy };
+  /** A test hook: the preview's clock. No CLI path sets it; absent is Date.now. */
+  previewClock?: () => number;
 }
 
 /**
  * Whether this run is the pull-request shaped one.
  *
- * The whole intent-at-pull-request flow engages on a resolved base ref or an
- * explicit `--spec`, and on nothing else. Without one of those, the intent
- * gate keeps exactly the command line v0.1 gave it: a developer running
- * `conductor run` on their own machine has not asked for a contract to be
- * imported, and importing one anyway would change what a local run means
- * without anybody having written that down.
+ * The whole intent-at-pull-request flow engages on a trust base, a resolved
+ * base ref or an explicit `--spec`, and on nothing else. Without one of
+ * those, the intent gate keeps exactly the command line v0.1 gave it: a
+ * developer running `conductor run` on their own machine has not asked for a
+ * contract to be imported, and importing one anyway would change what a
+ * local run means without anybody having written that down.
+ *
+ * A TRUST BASE ALWAYS MAKES THE RUN PULL-REQUEST SHAPED, with or without a
+ * base ref or GITHUB_BASE_REF (merge_group, workflow_dispatch and any CLI
+ * run that passes --trust-base alone). A run with a trust base is always
+ * judged as a pull request against that base: the change set is measured
+ * from it.
  */
 function isPullRequestShaped(options: RunOptions, env: NodeJS.ProcessEnv): boolean {
-  if (options.spec !== undefined) {
+  if (options.spec !== undefined || options.trustBase !== undefined) {
     return true;
   }
   return resolveBaseRef({ ...(options.base === undefined ? {} : { base: options.base }), env }) !== null;
@@ -280,6 +461,21 @@ function partitionGates(
   return { gates, deferred, excluded };
 }
 
+/** Declared in the policy file with enabled: false, in role order. */
+function disabledGates(policy: Policy): DisabledGate[] {
+  return GATE_ROLES.map((role) => policy.gates[role])
+    .filter((gate): gate is GatePolicy => gate !== undefined && !gate.enabled && !gate.excludedByCli)
+    .map((gate) => ({ role: gate.role, product: gate.product }));
+}
+
+/**
+ * How the could-not-run detail of every gate of a refused run starts. The
+ * per-gate summary line (src/output-text.ts, gateSummaryLine) reads it to say
+ * "trust base refused" from the outcome alone. Wording only: a gate carrying
+ * it is could-not-run either way.
+ */
+export const TRUST_BASE_REFUSED_DETAIL = 'the trust base could not be used: ';
+
 /**
  * The run that never happened, because the trust base could not be judged
  * against.
@@ -307,11 +503,11 @@ export function refusedTrustBase(
   policy: Policy,
   ref: string,
   detail: string,
-  options: { stage?: GateStage; now?: () => Date }
+  options: { stage?: GateStage; now?: () => Date; notGiven?: boolean; noPolicy?: boolean }
 ): RunResult {
   const { gates, deferred, excluded } = partitionGates(policy, options.stage);
   const outcomes = gates.map((gate) =>
-    preparationFailed({ ...gate, enforce: true }, `the trust base could not be used: ${detail}`)
+    preparationFailed({ ...gate, enforce: true }, `${TRUST_BASE_REFUSED_DETAIL}${detail}`)
   );
   const findings = outcomes.flatMap((outcome) => outcome.findings).sort(compareFindings);
 
@@ -329,12 +525,21 @@ export function refusedTrustBase(
     deferred,
     skipped: [],
     excluded,
+    // Always empty here: the equal-tree exception only ever applies to a run
+    // that was NOT refused, and this whole function is the refused path.
+    treeUnchanged: [],
     findings,
     // policyChanged is unknowable: the base side of the comparison is the
     // thing that could not be read. False rather than a third state, because
     // no proposal is reported on a run where nothing was judged. The refusal
     // itself is carried, and it is what both renderers lead with.
-    trustBase: { ref, policyChanged: false, refusal: detail },
+    trustBase: {
+      ref,
+      policyChanged: false,
+      refusal: detail,
+      ...(options.notGiven === true ? { notGiven: true } : {}),
+      ...(options.noPolicy === true ? { noPolicy: true } : {}),
+    },
     proposals: [],
     summary: {
       blocking: findings.filter((finding) => finding.blocking).length,
@@ -355,12 +560,29 @@ export function refusedTrustBase(
  */
 function collectProposals(
   outcomes: GateOutcome[],
-  trustBase: RunTrustBase | undefined
+  trustBase: RunTrustBase | undefined,
+  /**
+   * The intent gate's own control files this pull request adds or changes,
+   * observed while preparing it from the base ref (a contract or spec the
+   * base does not carry yet, an edit to the imported spec). They arrive here
+   * whether the gate then ran or was skipped.
+   */
+  preparation: ControlProposal[] = []
 ): ControlProposal[] {
   const proposals: ControlProposal[] = [];
   if (trustBase?.policyChanged === true) {
-    proposals.push({ product: 'conductor', role: null, line: POLICY_PROPOSAL_LINE });
+    const changes = trustBase.policyChanges ?? [];
+    // On a proposal the list holds only the keys that were NOT applied
+    // (src/cli.ts#policyForRun). Empty then means every key the head wrote
+    // was applied, and there is no unapplied change to announce.
+    if (changes.length === 0 && trustBase.proposal === undefined) {
+      proposals.push({ product: 'conductor', role: null, line: POLICY_PROPOSAL_LINE });
+    }
+    for (const change of changes) {
+      proposals.push({ product: 'conductor', role: null, line: policyChangeLine(change) });
+    }
   }
+  proposals.push(...preparation);
   for (const outcome of outcomes) {
     for (const line of outcome.trustBase?.proposals ?? []) {
       proposals.push({ product: outcome.product, role: outcome.role, line });
@@ -377,16 +599,199 @@ function collectProposals(
  * object rather than an undefined property: the option is optional and
  * `exactOptionalPropertyTypes` refuses an explicit undefined.
  */
-function nativeContractOption(repoRoot: string): { intentContract?: string } {
-  const contract = frozenNativeContractPath(repoRoot);
+function nativeContractOption(
+  repoRoot: string,
+  gate: GatePolicy
+): { intentContract?: Extract<ContractSource, { kind: 'native' }> } {
+  const contract = nativeContractSource(repoRoot, draftAccepted(gate));
   return contract === null ? {} : { intentContract: contract };
 }
 
+/**
+ * Whether this run hands the intent gate --no-require-frozen (issue 174).
+ *
+ * Read off the argument the gate is actually given, from the policy this run
+ * uses, not off one spelling of the key: `require-frozen: false` and
+ * `no-require-frozen: true` both render that flag. On a run with a trust base
+ * `gate` comes from the BASE's policy (`policyForRun` in src/cli.ts), so a
+ * pull request that sets the key on its own head changes nothing here.
+ *
+ * The umbrella decides nothing about the contract with it: it only stops
+ * passing over a committed draft that the gate, so told, would score.
+ */
+export function draftAccepted(gate: GatePolicy): boolean {
+  return (
+    gate.product === 'intent-guard' &&
+    renderOptionFlags(gate.options, gate.product).includes('--no-require-frozen')
+  );
+}
+
+/**
+ * Splits the gates a stage and a --gate flag left in two: the ones this run
+ * actually spawns, and the ones it records as tree-unchanged instead
+ * (issue #69).
+ *
+ * A no-op, returning `gates` unchanged with an empty second list, whenever
+ * `treeUnchanged` is not true -- which is every run outside the one accepted
+ * equal-tree shape (`headTreeEqualsBase`, called from `policyForRun` in
+ * cli.ts right after `refuseTrustBaseRef` returns null). Inside that shape a
+ * tree-reading gate has nothing to judge that the base ref did not already
+ * judge, so only the gates whose profile says `readsHistory` -- gitleaks
+ * today, see src/products.ts -- are kept to run with their ordinary
+ * arguments; gitleaks already gets `--log-opts <base>..HEAD`
+ * (src/gate-runner.ts, gateArgs), which is the range that still holds
+ * whatever was committed and backed out.
+ */
+function splitOnTreeUnchanged(
+  gates: GatePolicy[],
+  trustBase: RunTrustBase | undefined
+): { toRun: GatePolicy[]; treeUnchanged: TreeUnchangedGate[] } {
+  if (trustBase?.treeUnchanged !== true) {
+    return { toRun: gates, treeUnchanged: [] };
+  }
+  const toRun: GatePolicy[] = [];
+  const treeUnchanged: TreeUnchangedGate[] = [];
+  for (const gate of gates) {
+    if (profileFor(gate.product).readsHistory) {
+      toRun.push(gate);
+    } else {
+      treeUnchanged.push({ role: gate.role, product: gate.product });
+    }
+  }
+  return { toRun, treeUnchanged };
+}
+
+/**
+ * The environment variables the Action sets to say which version of each
+ * family gate it pinned. Since 0.13.0 a control input, in ONE DIRECTION
+ * ONLY: a gate that reports another version, or none, is could-not-run
+ * (runGate, and for the intent gate also before its preparation, below), and
+ * nothing else reads them. They can add a could-not-run and
+ * never clear a gate or drop a finding, so a run that sets them wrongly fails
+ * closed and a run without them is the plain run it always was. Resolution
+ * is unchanged.
+ */
+const EXPECTED_VERSION_ENV: Partial<Record<Product, string>> = {
+  'dep-guard': 'CONDUCTOR_EXPECTED_DEP_GUARD_VERSION',
+  'vault-guard': 'CONDUCTOR_EXPECTED_VAULT_GUARD_VERSION',
+  'intent-guard': 'CONDUCTOR_EXPECTED_INTENT_GUARD_VERSION',
+};
+
+/** The `expectedVersion` option for one gate, or nothing. Exact versions only. */
+function expectedVersionOption(product: Product, env: NodeJS.ProcessEnv): { expectedVersion?: string } {
+  const name = EXPECTED_VERSION_ENV[product];
+  const value = name === undefined ? undefined : env[name];
+  return value !== undefined && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value)
+    ? { expectedVersion: value }
+    : {};
+}
+
+/**
+ * The runGate options every gate of a run gets, the preview's included: the
+ * preview runs a gate with exactly these, plus its own `preview`.
+ */
+function gateRunOptions(gate: GatePolicy, options: RunOptions, env: NodeJS.ProcessEnv): RunGateOptions {
+  return {
+    repoRoot: options.repoRoot,
+    staged: options.staged,
+    pathValue: options.pathValue,
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...expectedVersionOption(gate.product, env),
+    // Offered to every child. runGate decides which ones take it: a gate
+    // below its pull-request-mode minimum is could-not-run, and a gate it is
+    // withheld from carries the reason on the outcome. NEVER left out of the
+    // preview: every pull-request protection keys off it (spec 5.2, finding 1).
+    ...(options.trustBase === undefined ? {} : { trustBase: options.trustBase.ref }),
+    // Where an external gate's working directory goes (its report file, its
+    // config from the base ref). The runner removes what it makes.
+    ...(options.tempRoot === undefined ? {} : { tempRoot: options.tempRoot }),
+  };
+}
+
+/**
+ * Runs `work`, and turns any throw into `fallback(message)`, the message
+ * cleaned for a log line and cut to 200 characters. Never rethrows: nothing
+ * the preview does may reach the verdict, and a throw would (spec 5.2,
+ * finding 3).
+ */
+export function guardPreview<T>(work: () => T, fallback: (message: string) => T): T {
+  try {
+    return work();
+  } catch (err) {
+    let raw: string;
+    try {
+      raw = err instanceof Error ? err.message : String(err);
+    } catch {
+      raw = 'an error that could not be described';
+    }
+    return fallback(cleanOutputLine(raw).slice(0, 200));
+  }
+}
+
+/**
+ * The preview under the proposed rules: each role of `policy` run once more,
+ * with the primary run's own options, trust base included, under one hard
+ * deadline. The intent role is deferred and never prepared.
+ */
+export function runPreview(policy: Policy, options: RunOptions): RunPreview {
+  const clock = options.previewClock ?? Date.now;
+  const start = clock();
+  const deadline = start + PREVIEW_BUDGET_MS;
+  const env = options.env ?? {};
+
+  const skipped: PreviewSkipped[] = [];
+  const deferred: GateRole[] = [];
+  const toRun: GatePolicy[] = [];
+  for (const role of GATE_ROLES) {
+    const gate = policy.gates[role];
+    if (gate === undefined) continue;
+    if (gate.excludedByCli) {
+      skipped.push({ role, product: gate.product, reason: 'excluded' });
+    } else if (!gate.enabled) {
+      skipped.push({ role, product: gate.product, reason: 'disabled' });
+    } else if (role === 'intent') {
+      // BEFORE the loop, and it never enters it: prepareIntent spawns the
+      // intent program (spec 5.2, finding 9).
+      deferred.push(role);
+    } else if (options.stage !== undefined && !runsAtStage(gate.stage, options.stage)) {
+      skipped.push({ role, product: gate.product, reason: 'stage' });
+    } else {
+      toRun.push(gate);
+    }
+  }
+
+  const gates: GateOutcome[] = [];
+  const overBudget: GateRole[] = [];
+  const cacheDir = mkdtempSync(path.join(options.tempRoot ?? os.tmpdir(), 'conductor-preview-'));
+  try {
+    for (const [index, gate] of toRun.entries()) {
+      if (deadline - clock() <= 0) {
+        overBudget.push(...toRun.slice(index).map((later) => later.role));
+        break;
+      }
+      gates.push(runGate(gate, { ...gateRunOptions(gate, options, env), preview: { deadline, clock, cacheDir } }));
+    }
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+
+  return {
+    gates,
+    findings: gates.flatMap((outcome) => outcome.findings).sort(compareFindings),
+    skipped,
+    deferred,
+    overBudget,
+    threw: null,
+  };
+}
+
 export function runAll(policy: Policy, options: RunOptions): RunResult {
-  const { gates, deferred, excluded } = partitionGates(policy, options.stage);
+  const { gates: partitioned, deferred, excluded } = partitionGates(policy, options.stage);
+  const { toRun: gates, treeUnchanged } = splitOnTreeUnchanged(partitioned, options.trustBase);
 
   const env = options.env ?? {};
   const skipped: SkippedGate[] = [];
+  const preparationProposals: ControlProposal[] = [];
   const cleanups: Array<() => void> = [];
 
   // Sequential, not concurrent. Three Node process starts is real overhead
@@ -422,15 +827,52 @@ export function runAll(policy: Policy, options: RunOptions): RunResult {
             }
           }
 
+          // THEN THE EXPECTED VERSION, still before the preparation spawns
+          // anything (residual 3, 2026-10-20). A failed or timed-out
+          // preparation ends this gate below, before runGate's own version
+          // check, so an off-pin build whose import-spec failed on a run with
+          // no trust base and enforce: false read as an unenforced
+          // preparation-failed, exit 0, instead of version-skew, exit 2. Same
+          // probe and same builder as runGate's. No expectation, no change.
+          const expected = expectedVersionOption(gate.product, env).expectedVersion;
+          if (expected !== undefined) {
+            const notExpected = expectedVersionBeforePreparation(gate, binary, {
+              repoRoot: options.repoRoot,
+              expectedVersion: expected,
+              ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+              ...(trustBaseRef === undefined ? {} : { trustBase: trustBaseRef }),
+            });
+            if (notExpected !== null) {
+              outcomes.push(notExpected);
+              continue;
+            }
+          }
+
+          const intentLimit = resolveTimeLimit(gate, options.timeoutMs);
           const prepared = prepareIntent({
             repoRoot: options.repoRoot,
             binary,
             env,
             ...(options.base === undefined ? {} : { base: options.base }),
             ...(options.spec === undefined ? {} : { spec: options.spec }),
-            ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+            // The same resolver runGate uses, so the preparation spawns and
+            // the gate's own spawns cannot disagree about its limit; each
+            // preparation spawn gets the full limit.
+            timeoutMs: intentLimit.ms,
             ...(options.tempRoot === undefined ? {} : { tempRoot: options.tempRoot }),
+            ...(trustBaseRef === undefined ? {} : { trustBase: trustBaseRef }),
+            draftAccepted: draftAccepted(gate),
           });
+
+          const proposed =
+            prepared.kind === 'skip'
+              ? prepared.proposals
+              : prepared.kind === 'ready'
+                ? prepared.preparation.proposals
+                : undefined;
+          for (const line of proposed ?? []) {
+            preparationProposals.push({ product: gate.product, role: gate.role, line });
+          }
 
           if (prepared.kind === 'skip') {
             skipped.push({
@@ -438,7 +880,24 @@ export function runAll(policy: Policy, options: RunOptions): RunResult {
               product: gate.product,
               reason: prepared.reason,
               detail: prepared.detail,
+              ...(prepared.selection === undefined ? {} : { selection: prepared.selection }),
             });
+            continue;
+          }
+          if (prepared.kind === 'timed-out') {
+            outcomes.push(
+              preparationTimedOut(
+                // The same enforce rule as a failed preparation, below.
+                trustBaseRef === undefined ? gate : { ...gate, enforce: true },
+                {
+                  step: prepared.step,
+                  elapsedMs: prepared.elapsedMs,
+                  signal: prepared.signal,
+                  limit: intentLimit,
+                  ...(trustBaseRef === undefined ? {} : { trustBase: trustBaseRef }),
+                }
+              )
+            );
             continue;
           }
           if (prepared.kind === 'failed') {
@@ -464,21 +923,14 @@ export function runAll(policy: Policy, options: RunOptions): RunResult {
 
       outcomes.push(
         runGate(gate, {
-          repoRoot: options.repoRoot,
-          staged: options.staged,
-          pathValue: options.pathValue,
-          ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+          ...gateRunOptions(gate, options, env),
           ...(intent === undefined ? {} : { intent }),
           // For a run with no preparation: which contract the child will read
           // out of the repository itself. Looked up only for the gate it is
           // about, so no other gate pays for the two stat calls.
           ...(intent !== undefined || gate.role !== 'intent'
             ? {}
-            : nativeContractOption(options.repoRoot)),
-          // Offered to every child. runGate decides which ones can take it,
-          // so a gate with no pull-request mode yet is not handed a flag it
-          // would reject, and the reason it was withheld is on the outcome.
-          ...(options.trustBase === undefined ? {} : { trustBase: options.trustBase.ref }),
+            : nativeContractOption(options.repoRoot, gate)),
         })
       );
     }
@@ -505,27 +957,128 @@ export function runAll(policy: Policy, options: RunOptions): RunResult {
   const exitCode = composeExitCode(
     outcomes.map((outcome) => ({
       couldNotRun: outcome.couldNotRun,
-      exitCode: outcome.exitCode,
+      exitBlocks: gateExitBlocks(outcome),
       hasBlockingFinding: outcome.findings.some((finding) => finding.blocking),
       enforce: outcome.enforce,
     }))
   );
+  const summary = {
+    blocking: findings.filter((finding) => finding.blocking).length,
+    byProduct,
+    bySeverity,
+  };
+  const proposals = collectProposals(outcomes, options.trustBase, preparationProposals);
+  // Words only, and never on a pull-request run: counted after the exit code
+  // is fixed, so nothing it reads can move it.
+  // Only on a blocked run (exit 1 as composed); a could-not-run run says that.
+  // Guarded like the preview: a throw here is no section, never exit 2 and
+  // never a lost report.
+  const existing =
+    options.trustBase === undefined && exitCode === EXIT_BLOCKED
+      ? guardPreview(
+          () => (options.existingFindingsCollector ?? collectExistingFindings)(outcomes, options.repoRoot),
+          () => null
+        )
+      : null;
+  // Before the preview too, so a preview of up to 300 s cannot move it.
+  const generatedAt = (options.now?.() ?? new Date()).toISOString();
+
+  // LAST, after outcomes, findings, summary, exitCode and proposals are
+  // fixed, and nothing above reads it. Inside the throw wrapper, so a throw
+  // here is one line in the report and never exit 2 (spec 5.2, finding 3).
+  const previewPolicy = options.preview?.policy;
+  const preview =
+    previewPolicy === undefined
+      ? undefined
+      : guardPreview(
+          () => runPreview(previewPolicy, options),
+          (message): RunPreview => ({
+            gates: [],
+            findings: [],
+            skipped: [],
+            deferred: [],
+            overBudget: [],
+            threw: message,
+          })
+        );
 
   return {
     schemaVersion: 1,
-    generatedAt: (options.now?.() ?? new Date()).toISOString(),
+    generatedAt,
     gates: outcomes,
+    // Absent rather than empty when nothing is disabled, so a run with every
+    // gate on serialises exactly as it did before this field existed.
+    ...(disabledGates(policy).length === 0 ? {} : { disabled: disabledGates(policy) }),
     deferred,
     skipped,
     excluded,
+    treeUnchanged,
     findings,
     trustBase: options.trustBase ?? null,
-    proposals: collectProposals(outcomes, options.trustBase),
-    summary: {
-      blocking: findings.filter((finding) => finding.blocking).length,
-      byProduct,
-      bySeverity,
-    },
+    proposals,
+    summary,
     exitCode,
+    ...(existing === null ? {} : { existingFindings: existing }),
+    ...(preview === undefined ? {} : { preview }),
   };
+}
+
+/**
+ * Whether this run's policy was the one the pull request adds (issue 101).
+ * A fact about where the rules came from, whatever the run then exited with.
+ */
+export function ranProposedPolicy(result: RunResult): boolean {
+  return result.trustBase?.proposal !== undefined && (result.trustBase.refusal ?? null) === null;
+}
+
+/**
+ * Whether this run is a PROPOSAL OUTCOME: it ran the policy the pull request
+ * adds, and exits 0 because nothing on the base could have been enforced.
+ * False for a run of a proposed policy in which an enforced gate could not
+ * run: that one is could-not-run, exit 2, like any other.
+ */
+export function isProposal(result: RunResult): boolean {
+  return ranProposedPolicy(result) && result.exitCode === EXIT_OK;
+}
+
+/**
+ * THE ONE PLACE A PROPOSAL'S EXIT CODE IS WRITTEN, applied by the CLI to the
+ * result of `runAll` on a run of the policy a pull request adds, exactly as
+ * `refusedTrustBase` writes its own.
+ *
+ * Two answers and no third:
+ *
+ *  - 2 when any gate the proposed policy ENFORCES could not run (ruled
+ *    2026-11-10). A setup fault is what a red check is for, the adoption
+ *    pull request is the cheapest place to fix it, and a named gate under a
+ *    green check is in practice a silent pass. `composeExitCode` already
+ *    said 2 for this; it is kept, never softened. Anything `runAll` returned
+ *    that is not 0 or 1 is kept as could-not-run too.
+ *  - 0 otherwise, whatever the gates found. The base has no policy, so
+ *    nothing here could have been enforced, and a blocking finding is
+ *    reported as what WOULD block once the policy is on the base branch.
+ *
+ * A gate with enforce: false that could not run does not change the code,
+ * as on every other run. Throws when handed a run that was not marked as a
+ * proposed policy, or was refused: turning any other run's exit code into 0
+ * is exactly what this must never do.
+ */
+export function asProposal(result: RunResult): RunResult {
+  if (!ranProposedPolicy(result)) {
+    throw new Error('asProposal was handed a run that is not a run of a proposed policy');
+  }
+  const couldNotRun =
+    (result.exitCode !== EXIT_OK && result.exitCode !== EXIT_BLOCKED) ||
+    result.gates.some((gate) => gate.enforce && gate.couldNotRun !== null);
+  return { ...result, exitCode: couldNotRun ? EXIT_COULD_NOT_RUN : EXIT_OK };
+}
+
+/** The part of a trust base only the reports read. */
+interface BaseTipForDisplay {
+  /**
+   * The base branch's tip, when the Action moved this trust base past it
+   * (`withMovedBaseTip`, trust-base.ts). Printed by the reports and read by
+   * nothing else.
+   */
+  baseTip?: string;
 }

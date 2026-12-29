@@ -30,7 +30,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  # Install, build, and test live here, and this job has no id-token.
+  # GitHub permissions are per job, so a dependency install script in the
+  # same job as the publish token could request that token. The release job
+  # below is the only one that can publish, and it publishes a tarball this
+  # job already packed. It does not install this repository's dependencies.
+  # The scope of that split is the publish token only: the tarball is still
+  # built in this job, where dependency install scripts run, so the split
+  # keeps those scripts away from the token and does not by itself
+  # guarantee the integrity of the built output.
+  prepare:
     # Published so the smoke job can test the version that is actually on the
     # registry. It used to derive that from the TAG, which is correct only for
     # a package release: on an action-only tag the tag version is by
@@ -39,24 +48,26 @@ jobs:
     # that did exactly what it was supposed to.
     outputs:
       package_version: ${{ steps.kind.outputs.package_version }}
+      action_only: ${{ steps.kind.outputs.action_only }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
-        node-version: 22.14.0
+        node-version: 22.23.4
+        check-latest: true
         cache: 'pnpm'
-        registry-url: 'https://registry.npmjs.org'
 
     # The classifier below imports the yaml package, so node_modules has to
     # exist before it runs. This is the only reason install sits above the
@@ -144,10 +155,12 @@ jobs:
         git fetch origin main:refs/remotes/origin/main
 
         # "git tag v0.2.0 SOME_COMMIT && git push --tags" fires this
-        # workflow from any commit, on or off main. This repository has no
-        # branch protection and no tag ruleset, so without this check a tag
-        # on a side branch walks straight into an OIDC trusted publish, with
-        # a real tag and a matching GitHub Release to show for it.
+        # workflow from any commit, on or off main. Branch protection on
+        # main and a tag ruleset now exist, but neither stops a tag from
+        # being pushed at a commit on a side branch. Keep this check as
+        # defence in depth: without it such a tag walks straight into an
+        # OIDC trusted publish, with a real tag and a matching GitHub
+        # Release to show for it.
         if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
           echo "::error::Tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not an ancestor of origin/main. Publishing it would put code that never merged on the registry under a real tag. Refusing to publish."
           exit 1
@@ -175,12 +188,91 @@ jobs:
     - name: Run tests
       run: pnpm test
 
+    # Pack here, while this job still has the built tree and still has no
+    # publish token. The release job publishes this file and does not run
+    # pnpm install. Skipped on an action-only tag, which publishes nothing.
+    - name: Pack the publishable tarball
+      if: steps.kind.outputs.action_only == 'false'
+      run: |
+        mkdir -p pack-out
+        pnpm pack --pack-destination pack-out
+
+    # pack-out must hold exactly one tarball, and the package.json inside it
+    # must carry the name and version of the root package.json. A pack that
+    # silently produced nothing, or packed the wrong thing, stops here,
+    # before anything leaves this job.
+    - name: Check the packed tarball matches the package
+      if: steps.kind.outputs.action_only == 'false'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        tarballs=(pack-out/*.tgz)
+        shopt -u nullglob
+        if [[ "${#tarballs[@]}" -ne 1 ]]; then
+          echo "::error::pack-out holds ${#tarballs[@]} tarballs, expected exactly one."
+          exit 1
+        fi
+        want="$(node -p "const p = require('./package.json'); p.name + '@' + p.version")"
+        got="$(tar -xzOf "${tarballs[0]}" package/package.json | node -p "const p = JSON.parse(require('fs').readFileSync(0, 'utf8')); p.name + '@' + p.version")"
+        if [[ "${got}" != "${want}" ]]; then
+          echo "::error::pack-out holds ${got}, expected ${want} from package.json."
+          exit 1
+        fi
+        echo "pack-out: ${got}"
+
+    - name: Upload the packed tarball
+      if: steps.kind.outputs.action_only == 'false'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: npm-pack
+        path: pack-out/*.tgz
+        if-no-files-found: error
+        retention-days: 1
+
+  release:
+    needs: prepare
+    runs-on: ubuntu-latest
+    # Approval gate for the publish. The environment is created in the
+    # repository settings, and this job, the only one with id-token, runs in
+    # it, so a publish waits for its approval. The npm trusted publisher is
+    # bound to this workflow file only; no environment binding is configured
+    # on the npm side.
+    environment: npm-publish
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      package_version: ${{ needs.prepare.outputs.package_version }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 22.23.4
+        check-latest: true
+        registry-url: 'https://registry.npmjs.org'
+
     # npm Trusted Publishing (OIDC): no NPM_TOKEN, auth via id-token: write
     # plus a trusted publisher configured on the package. Requires npm CLI
     # >= 11.5.1 (Node >= 22.14.0). Pin major 11 -- npm@12 needs a newer Node
-    # than this job runs. Mirrors dep-guard and vault-guard's release.yml.
+    # than this job runs. This installs npm itself, not this repository's
+    # dependencies. Those were installed in prepare, which has no id-token.
+    # Exact version, so a new npm 11.x never runs with the OIDC token
+    # unreviewed: 11.21.1, published 2026-10-15. Bump it deliberately.
     - name: Upgrade npm for OIDC trusted publishing
-      run: npm install -g npm@11
+      if: needs.prepare.outputs.action_only == 'false'
+      run: npm install -g npm@11.21.1
+
+    - name: Download the packed tarball
+      if: needs.prepare.outputs.action_only == 'false'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: npm-pack
+        path: pack-out
 
     # Skips a publish whose exact version is already on the registry, so a
     # tag run stays green after a version was published by hand. That
@@ -202,7 +294,7 @@ jobs:
     # true. Gated on the string 'false' rather than on a negation, so a step
     # output that failed to be written cannot read as "go ahead and publish".
     - name: Publish to npm
-      if: steps.kind.outputs.action_only == 'false'
+      if: needs.prepare.outputs.action_only == 'false'
       run: |
         set -euo pipefail
         name="$(node -p "require('./package.json').name")"
@@ -216,24 +308,30 @@ jobs:
           # attestation on its own, npm's own documentation says the flag is
           # unnecessary under OIDC, and neither dep-guard nor vault-guard
           # passes it. It buys no attestation and adds a way to fail.
-          # --no-git-checks stays: a tag checkout is on a detached head.
-          pnpm publish --access public --no-git-checks
+          # The path MUST start with ./ : npm reads a bare "dir/file.tgz"
+          # (one slash, no leading dot) as the GitHub shorthand owner/repo
+          # and tries to clone it over SSH. The v0.10.0 run failed exactly
+          # that way with exit 128 and published nothing. A path that starts
+          # with ./ is always a local file to npm.
+          tarball="$(find pack-out -name '*.tgz' -print)"
+          test -n "$tarball"
+          npm publish "./$tarball" --access public
         fi
 
     # Both kinds of release get a Release page; only the body differs, because
     # a page saying "Published to npm" on a tag that published nothing is the
     # kind of small lie that later gets believed.
     - name: Create GitHub Release (package)
-      if: steps.kind.outputs.action_only == 'false'
-      uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+      if: needs.prepare.outputs.action_only == 'false'
+      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
       with:
         generate_release_notes: true
         body: |
           Published @vaultcompass/conductor to npm.
 
     - name: Create GitHub Release (action-only)
-      if: steps.kind.outputs.action_only == 'true'
-      uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+      if: needs.prepare.outputs.action_only == 'true'
+      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
       with:
         generate_release_notes: true
         body: |
@@ -255,9 +353,10 @@ jobs:
     # the org settings happen to grant.
     permissions: {}
     steps:
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.x
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install published CLI and run smoke commands
@@ -289,15 +388,22 @@ jobs:
           # Two minutes was too short a budget to hang a red release run on:
           # intent-guard has watched one of its packages take about six
           # minutes to appear. Leave the registry room to be slow.
-          ATTEMPTS=36
-          DELAY=10
+          #
+          # About 20 minutes now: the registry has served version metadata
+          # about 9 minutes and the tarball about 15 minutes after publish.
+          # "npm install" fetches the tarball, so wait for both.
+          ATTEMPTS=80
+          DELAY=15
           BUDGET=$(( (ATTEMPTS - 1) * DELAY ))
           FOUND=0
           for i in $(seq 1 "${ATTEMPTS}"); do
             if [[ "$(npm view "@vaultcompass/conductor@${VERSION}" version 2>/dev/null)" == "${VERSION}" ]]; then
-              echo "Package visible on registry."
-              FOUND=1
-              break
+              TARBALL="$(npm view "@vaultcompass/conductor@${VERSION}" dist.tarball 2>/dev/null || true)"
+              if [[ -n "${TARBALL}" ]] && curl -sfI -o /dev/null "${TARBALL}"; then
+                echo "Package and tarball visible on registry."
+                FOUND=1
+                break
+              fi
             fi
             # No sleep after the last attempt: the loop is about to give up,
             # and sleeping first only makes the timeout later than it says.

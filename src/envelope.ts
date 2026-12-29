@@ -2,7 +2,7 @@
 //
 // This shape is NOT published. SARIF is the family's published finding
 // format, and every field here exists to make one SARIF mapping decision
-// possible without the mapping having to know which of the three gates it
+// possible without the mapping having to know which of the five gates it
 // is looking at. Keeping it internal is what lets it change when a gate
 // changes, without anybody's pipeline breaking.
 //
@@ -61,7 +61,13 @@ export interface Fingerprint {
 
 export type Subject =
   | { kind: 'package'; name: string; manifest: string; lockfile?: string }
-  /** `column` and `endColumn` are 1-based here even where the source is 0-based. */
+  /**
+   * `column` and `endColumn` are 1-based here even where the source is
+   * 0-based (SARIF 2.1.0 sets a minimum of 1 on both). The gitleaks
+   * normalizer enforces it: a column below 1 becomes 1, and an `endColumn`
+   * is kept only when it is at least `column` and on the same line.
+   * vault-guard's is its 0-based column plus one, with no `endColumn`.
+   */
   | { kind: 'location'; file: string; line: number; column: number; endColumn?: number }
   | { kind: 'paths'; paths: string[] }
   | { kind: 'contract'; category?: string }
@@ -143,6 +149,14 @@ export interface NormalizedGateOutput {
     /** One line per control input the head proposes to change. */
     proposals: string[];
   };
+  /**
+   * osv-scanner only: every package that carried a verdict which is not an
+   * advisory, one line each ("license_violations (click@8.1.7)"). osv-scanner
+   * exits 1 for those as well as for an advisory, and none of them is a
+   * finding here, so the exit-code exception for present-on-base findings
+   * (src/exit-codes.ts, gateExitBlocks, condition f) reads this instead.
+   */
+  otherVerdicts?: string[];
 }
 
 export class NormalizeError extends Error {
@@ -150,6 +164,11 @@ export class NormalizeError extends Error {
     super(message);
     this.name = 'NormalizeError';
   }
+}
+
+/** Whether a gate's reported threshold is one atOrAboveThreshold can judge by: a ladder level, or `none`. */
+export function isKnownThreshold(threshold: string | null): threshold is string {
+  return threshold !== null && (threshold === 'none' || SHARED_LADDER.includes(threshold));
 }
 
 /** True when `severity` is at or above `threshold` on the shared four-level ladder. */

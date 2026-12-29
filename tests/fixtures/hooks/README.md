@@ -38,6 +38,45 @@ that named a bypass flag, which is the thing that changed; the test that
 reads it asserts it is NOT what init writes today, so the fixture cannot
 quietly drift into being the current body and pass for the wrong reason.
 
+`conductor-1.0.0-pre-commit.sh` is the same kind of file: conductor's own
+hook body as 1.0.0 shipped it, extracted byte for byte from the 1.0.0
+source. Its digest is the one `PREVIOUS_HOOK_SHA256` in src/init.ts holds,
+so that with the manifest gone (a git clean removes `.guardrails/`) an
+unedited 1.0.0 hook is updated rather than refused as edited; the test that
+reads it checks the digest, so the constant and the file cannot drift
+apart.
+
+`conductor-1.1.0-pre-commit.sh` is 1.1.0's hook body with nothing recorded,
+`renderHook(null)` as the 1.1.0 source has it, byte for byte. A 1.1.0 hook
+that recorded a node and a conductor differs from it only on its three
+`conductor_node=`, `conductor_entry=` and `conductor_bin=` lines, so init
+compares an installed hook with those lines emptied against the digest in
+`PREVIOUS_HOOK_SHA256`; every other byte still has to match.
+
+`conductor-1.2.0-pre-commit.sh` is 1.2.0's hook body with nothing recorded,
+`renderHook(null)` as the v1.2.0 tag's source has it, byte for byte: the
+function was taken out of `src/init.ts` at that tag, compiled, and called
+with no runtime, the same way that reproduces the 1.1.0 file above
+exactly. A 1.2.0 hook records into four lines, the three above and
+`conductor_command_dir=`, and is compared with all four emptied. It is the
+last body before the hook re-checked its recorded paths (issue 242).
+
+`conductor-1.2.1-pre-commit.sh` is 1.2.1's hook body with nothing recorded,
+`renderHook(null)` as the v1.2.1 tag's source has it, byte for byte: built
+from a checkout whose `src/` does not differ from the tag and called with
+no runtime. It is compared the same way as 1.2.0's, its four recorded
+lines emptied. It is the last body before init applied the owner and mode
+rule to the node, the entry and the install, and before the hook refused
+a directory it puts on PATH that is writable by everyone, sticky bit or
+not (issue 255).
+
+`conductor-1.2.2-pre-commit.sh` is 1.2.2's hook body with nothing recorded,
+`renderHook(null)` as the v1.2.2 tag's source has it, byte for byte: built
+from a checkout whose `src/` does not differ from the tag and called with
+no runtime. It is compared the same way as 1.2.1's, its four recorded
+lines emptied. It is the last body before the hook re-checked group write
+at commit (issue 269).
+
 ## lefthook 2.1.12 and 1.7.18
 
     pnpm add -D lefthook@<version>

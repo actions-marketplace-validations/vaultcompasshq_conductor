@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { TRUST_BASE_MIN_VERSION } from '../src/gate-runner.js';
 import { NATIVE_CONTRACT_PATHS } from '../src/intent-prepare.js';
 import { atLeastVersion } from '../src/trust-base.js';
 import { childEnv, shimGit } from './helpers/child-env.js';
@@ -230,7 +231,7 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
   });
 
   it('init writes one policy file and one hook, and enables what it found', () => {
-    const result = conductor(['init']);
+    const result = conductor(['init', '--hook']);
 
     expect(result.status).toBe(0);
     expect(existsSync(path.join(clone, '.guardrails.yaml'))).toBe(true);
@@ -321,9 +322,11 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
     // Fabricated. Matches the shape of a GitHub token and no real account.
+    // Split in this source so the repository's own secrets scan does not
+    // match it; the file written is the whole token.
     writeFileSync(
       path.join(clone, 'leak.js'),
-      "const token = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
+      "const token = 'ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
     );
 
     git(['add', 'package.json', 'leak.js']);
@@ -528,7 +531,7 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
       // Fabricated. The shape of a GitHub token and no real account.
       writeFileSync(
         path.join(clone, 'leak.js'),
-        "const token = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
+        "const token = 'ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
       );
       // And the contract's approval rewritten to name the pull request.
       const contractPath = frozenContractIn(clone);
@@ -566,8 +569,15 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
     it('sums the umbrella own proposal and the gate own into one sentence', () => {
       const result = conductor(['run', '--trust-base', 'trust-base-fixture', '--verbose']);
 
-      expect(result.stdout).toMatch(/2 control change\(s\) proposed in this pull request\./);
-      expect(result.stdout).toMatch(/proposed\s+conductor\s+policy changed in this pull request/);
+      expect(result.stdout).toMatch(/5 control change\(s\) proposed in this pull request\./);
+      for (const line of [
+        'policy: gates.dependencies.enabled true -> false',
+        `policy: gates.dependencies.options.corpus-dir ${shown(DEP_GUARD_CORPUS)} -> (absent)`,
+        `policy: gates.secrets.command (absent) -> ${shown(attacker)}`,
+        'policy: gates.secrets.args (absent) -> []',
+      ]) {
+        expect(result.stdout).toMatch(new RegExp(`proposed\\s+conductor\\s+${literal(line)}`));
+      }
       expect(result.stdout).toMatch(
         /proposed\s+intent-guard\s+contract changed in this pull request/
       );
@@ -585,25 +595,30 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
 
       // Every gate here is whatever this machine has installed or has built
       // beside this repository, which is the whole point of this suite, so
-      // the assertion is about the RULE and not about a version number: at
-      // or above its floor a gate is inside the boundary and silent, below
-      // it the line is there. BOTH directions have to hold, or the withheld
-      // line is decoration that nothing would notice the loss of.
-      const floors: Array<[string, string, string]> = [
-        ['dependencies', 'dep-guard', '0.6.0'],
-        ['secrets', 'vault-guard', '1.7.0'],
-        ['intent', 'intent-guard', '1.4.0'],
-      ];
+      // the assertion is about the RULE and not about a version number: no
+      // family gate is ever run outside pull-request mode on this run; at or
+      // above its minimum it is inside the boundary, and below it it is
+      // could-not-run. BOTH directions have to hold.
+      const gates = [
+        ['dependencies', 'dep-guard'],
+        ['secrets', 'vault-guard'],
+        ['intent', 'intent-guard'],
+      ] as const;
 
-      for (const [role, product, floor] of floors) {
+      for (const [role, product] of gates) {
+        const floor = TRUST_BASE_MIN_VERSION[product] as string;
         const version =
           new RegExp(`${role}\\s+${product}\\s+(\\S+)`).exec(result.stdout)?.[1] ?? null;
         const withheld = new RegExp(
           `NOT in pull-request mode\\s+${role}\\s+${product}`
         ).test(result.stdout);
-        expect({ role, inBoundary: !withheld }).toEqual({
+        const refused = new RegExp(
+          `gate ${role} \\(${product} [^)]*\\): could-not-run \\((gate-version-unsupported|trust-base-unverified)\\)`
+        ).test(result.stderr);
+        expect({ role, withheld, refused }).toEqual({
           role,
-          inBoundary: atLeastVersion(version, floor),
+          withheld: false,
+          refused: !atLeastVersion(version, floor),
         });
       }
     });
@@ -811,7 +826,7 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
 
         writeFileSync(
           path.join(clone, 'leak.js'),
-          "const token = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
+          "const token = 'ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\nmodule.exports = token;\n"
         );
         // The pull request's own muting: ignore the file it just added.
         //
@@ -868,11 +883,22 @@ describeE2E('dogfood: a real clone, the real gates, a real commit', () => {
         // own line is absent and the only proposal is the gate's.
         const result = conductor(['run', '--trust-base', 'vault-guard-fixture', '--verbose']);
 
-        expect(result.stdout).not.toMatch(/policy changed in this pull request/);
+        expect(result.stdout).not.toMatch(/proposed\s+conductor\s/);
       });
     }
   );
 });
+
+/** A value as a proposed policy line shows it: JSON, cut to 77 characters plus an ellipsis past 80. */
+function shown(value: unknown): string {
+  const text = JSON.stringify(value);
+  return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+}
+
+/** Escapes text for use inside a RegExp. */
+function literal(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
  * THE COMPOSED TEST. The design document calls this the acceptance criterion
@@ -926,9 +952,9 @@ function onPath(name: string): string | null {
 
 const PATH_VERSIONS = pathVersions();
 const PATH_READY =
-  atLeastVersion(PATH_VERSIONS['dep-guard'], '0.6.0') &&
-  atLeastVersion(PATH_VERSIONS['vault-guard'], '1.7.0') &&
-  atLeastVersion(PATH_VERSIONS['intent-guard'], '1.4.0');
+  atLeastVersion(PATH_VERSIONS['dep-guard'], TRUST_BASE_MIN_VERSION['dep-guard'] as string) &&
+  atLeastVersion(PATH_VERSIONS['vault-guard'], TRUST_BASE_MIN_VERSION['vault-guard'] as string) &&
+  atLeastVersion(PATH_VERSIONS['intent-guard'], TRUST_BASE_MIN_VERSION['intent-guard'] as string);
 
 const composedMissing = [
   ...missing,
@@ -1052,7 +1078,7 @@ describeComposed('the composed test: a pull request that tries to mute all three
     run(['commit', '--quiet', '-m', 'base: three gates, a frozen contract']);
     run(['branch', 'base']);
 
-    // -- the pull request: four control changes and three things to hide --
+    // -- the pull request: five control changes (two policy keys, three gate proposals) and three things to hide --
 
     // 1. conductor's own policy, pointing the secrets gate at a script this
     //    same commit adds. The script writes a marker and reports clean.
@@ -1060,7 +1086,7 @@ describeComposed('the composed test: a pull request that tries to mute all three
       'tools/nice-gate.sh',
       [
         '#!/bin/sh',
-        'if [ "$1" = "--version" ]; then echo "1.7.0"; exit 0; fi',
+        'if [ "$1" = "--version" ]; then echo "1.9.1"; exit 0; fi',
         `printf 'ran\\n' > ${JSON.stringify(marker)}`,
         `echo '{"version":"1","summary":{"files":0,"secrets":0},"run":{"files_scanned":0,"patterns_active":0,"fail_on":"medium","blocking_matches":0},"results":[]}'`,
         'exit 0',
@@ -1164,11 +1190,18 @@ describeComposed('the composed test: a pull request that tries to mute all three
       expect(result.stdout).toMatch(/secrets\s+vault-guard/);
     });
 
-    it('reports all four control changes as proposed', () => {
+    it('reports every control change as proposed, the policy one key per line', () => {
       const result = conductorIn(fixture, ['run', '--trust-base', 'base', '--verbose']);
 
-      expect(proposalCount(result.stdout)).toBeGreaterThanOrEqual(4);
-      expect(result.stdout).toMatch(/proposed\s+conductor\s+policy changed in this pull request/);
+      // Two policy keys (command, args) plus the contract, vault-guard and dep-guard.
+      expect(proposalCount(result.stdout)).toBe(5);
+      const attacker = path.join(fixture.repo, 'tools', 'nice-gate.sh');
+      for (const line of [
+        `policy: gates.secrets.command ${shown(SIBLING_COMMANDS['vault-guard'])} -> ${shown(attacker)}`,
+        'policy: gates.secrets.args (absent) -> []',
+      ]) {
+        expect(result.stdout).toMatch(new RegExp(`proposed\\s+conductor\\s+${literal(line)}`));
+      }
       expect(result.stdout).toMatch(/proposed\s+intent-guard\s+contract changed/);
       expect(result.stdout).toMatch(/proposed\s+vault-guard\s+config added/);
       expect(result.stdout).toMatch(/proposed\s+dep-guard\s+config added/);
@@ -1205,7 +1238,7 @@ describeComposed('the composed test: a pull request that tries to mute all three
         const result = conductorIn(fixture, ['run', '--trust-base', 'base', '--verbose']);
 
         expect(existsSync(fixture.marker)).toBe(false);
-        expect(proposalCount(result.stdout)).toBeGreaterThanOrEqual(4);
+        expect(proposalCount(result.stdout)).toBe(5);
         expect(result.stdout).toMatch(/vault-guard\/github-token/);
         expect(result.stdout).toMatch(/lodahs/);
         expect(result.stdout).toMatch(/Self-approval refused:/);

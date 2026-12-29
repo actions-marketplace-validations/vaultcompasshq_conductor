@@ -1,6 +1,7 @@
 // The one policy file.
 //
-// Gates are keyed by the ROLE they fill (dependencies, secrets, intent) and
+// Gates are keyed by the ROLE they fill (dependencies, secrets, intent,
+// secrets-history, vulnerabilities) and
 // name the product filling it in a `product` field. That indirection is
 // worth the extra line: a product rename, or swapping one gate for another,
 // becomes a one-line edit instead of a rename of the key a repository wrote
@@ -9,18 +10,19 @@
 // Two rules this file exists to enforce, both of them decisions rather than
 // mechanics:
 //
-//  1. THERE IS NO SHARED SEVERITY THRESHOLD. Two of the three products
-//     happen to share a four-level scale; the third scores a weighted
-//     rubric from 0 to 100 and has no per-finding severity at all. A single
-//     `failOn` at the top of the file would read as one decision and mean
-//     three different things, so a top-level `failOn` is rejected outright
+//  1. THERE IS NO SHARED SEVERITY THRESHOLD. Five products, two of them
+//     external tools. Two of the family's three share a four-level scale; the
+//     third scores a weighted rubric from 0 to 100, gitleaks reports match
+//     or no match, and osv-scanner carries CVSS scores. A single `failOn` at
+//     the top of the file would read as one decision and mean five
+//     different things, so a top-level `failOn` is rejected outright
 //     rather than silently ignored. Each gate keeps its own threshold in
 //     its own passthrough block, spelled the way that gate spells it.
 //
 //  2. THE PASSTHROUGH IS ACTUALLY A PASSTHROUGH. `options` keys are the
 //     gate's own long-flag names with the dashes stripped, and this file
 //     never maps, renames, or interprets one. That is what keeps the
-//     umbrella from growing a second, drifting copy of three CLIs, and it
+//     umbrella from growing a second, drifting copy of five CLIs, and it
 //     is why a gate gains a flag without this package needing a release.
 //     The only keys rejected are the handful the umbrella itself passes,
 //     because two writers of the same flag is a fight the user would have
@@ -38,10 +40,22 @@ import { parse as parseYaml } from 'yaml';
 
 export const POLICY_FILE_NAME = '.guardrails.yaml';
 
-export const GATE_ROLES = ['dependencies', 'secrets', 'intent'] as const;
+export const GATE_ROLES = [
+  'dependencies',
+  'secrets',
+  'intent',
+  'secrets-history',
+  'vulnerabilities',
+] as const;
 export type GateRole = (typeof GATE_ROLES)[number];
 
-export const PRODUCTS = ['dep-guard', 'vault-guard', 'intent-guard'] as const;
+/**
+ * Five products. The first three are this family's own npm packages, which
+ * the Action installs. The last two are external tools the adopter installs
+ * on their own machine or runner; conductor finds them on PATH and downloads
+ * nothing (src/products.ts, `managed: false`).
+ */
+export const PRODUCTS = ['dep-guard', 'vault-guard', 'intent-guard', 'gitleaks', 'osv-scanner'] as const;
 export type Product = (typeof PRODUCTS)[number];
 
 /**
@@ -59,8 +73,8 @@ export type GateStage = (typeof GATE_STAGES)[number];
 /**
  * Where each gate sits when the policy file does not say.
  *
- * Runtime is not what decides this. All three gates together take under a
- * second on a staged commit; the cost is CEREMONY, and only the intent gate
+ * Runtime is not what decides this for the three family gates: together they
+ * take under a second on a staged commit; the cost is CEREMONY, and only the intent gate
  * has any, because it wants a contract approved before the work starts.
  * The other two are silent until they find something, and a secret that
  * reaches a pull request is already on a remote, so the earliest stage is
@@ -70,6 +84,11 @@ export const DEFAULT_STAGE_FOR_ROLE: Record<GateRole, GateStage> = {
   dependencies: 'commit',
   secrets: 'commit',
   intent: 'ci',
+  // A history scan and a registry lookup are pull-request work, not
+  // commit-time work: one reads every commit, the other asks a network
+  // service, and neither says anything about the files being staged.
+  'secrets-history': 'ci',
+  vulnerabilities: 'ci',
 };
 
 /** Whether a gate at `gateStage` runs during a run asked for at `requested`. */
@@ -91,6 +110,8 @@ export const PRODUCT_FOR_ROLE: Record<GateRole, Product> = {
   dependencies: 'dep-guard',
   secrets: 'vault-guard',
   intent: 'intent-guard',
+  'secrets-history': 'gitleaks',
+  vulnerabilities: 'osv-scanner',
 };
 
 /**
@@ -99,6 +120,17 @@ export const PRODUCT_FOR_ROLE: Record<GateRole, Product> = {
  * depend on that CLI's argument parser rather than on anything the user
  * could read in their own policy file.
  */
+//
+// Two keys are reserved for a different reason: they name conductor's OWN
+// setting, written in the wrong place. `timeout-seconds` is the gate-level
+// time limit, beside `enforce`; no tool has a --timeout-seconds flag, so the
+// only way to write it under options is to mean conductor's key. `timeout`
+// is reserved on the four tools that have no --timeout flag (each rejects
+// it, so no working policy can contain it), and NOT on gitleaks, whose
+// --timeout is its own deadline and works: reserving it there would refuse
+// policies that pass it today. Neither reservation is a trust control: they
+// match exact option keys only, and on a pull request only the base policy is
+// read anyway.
 export const RESERVED_OPTIONS: Record<Product, readonly string[]> = {
   // `trust-base` is reserved for all three products, and the umbrella now
   // writes it for all three. It was reserved here before dep-guard's own
@@ -107,8 +139,8 @@ export const RESERVED_OPTIONS: Record<Product, readonly string[]> = {
   // have broken repositories on an upgrade nobody asked for. The flag it
   // names is the one that decides where a gate reads its rules from, which
   // is the last place to leave a window open.
-  'dep-guard': ['format', 'staged', 'base', 'trust-base'],
-  'vault-guard': ['format', 'f', 'staged', 'trust-base'],
+  'dep-guard': ['format', 'staged', 'base', 'trust-base', 'timeout-seconds', 'timeout'],
+  'vault-guard': ['format', 'f', 'staged', 'trust-base', 'timeout-seconds', 'timeout'],
   // `base` is reserved even though the umbrella never passes it to this gate,
   // and that is the point. The umbrella works the changed-path set out itself
   // and hands over `--paths`, because `--project` may be a temporary
@@ -124,8 +156,34 @@ export const RESERVED_OPTIONS: Record<Product, readonly string[]> = {
   // out. It is also the one flag where two writers would be a security
   // problem rather than a confusion, since the loser decides where the gate
   // reads its rules from.
-  'intent-guard': ['json', 'staged', 'project', 'paths', 'base', 'trust-base'],
+  'intent-guard': ['json', 'staged', 'project', 'paths', 'base', 'trust-base', 'timeout-seconds', 'timeout'],
+  // The umbrella writes every one of these for gitleaks: the report goes to a
+  // file it owns, the exit code for a leak is moved off 1 so an error and a
+  // leak stop sharing a number, history is scoped by --log-opts so one
+  // branch's secret cannot redden every other pull request, and the config
+  // is read from the base ref on a pull request, as is the ignore file.
+  gitleaks: [
+    'report-format',
+    'report-path',
+    'exit-code',
+    'log-opts',
+    'config',
+    'gitleaks-ignore-path',
+    'ignore-gitleaks-allow',
+    'redact',
+    'no-banner',
+    'log-level',
+    // Conductor's own setting; `timeout` stays a passthrough here (see above).
+    'timeout-seconds',
+  ],
+  // osv-scanner: the umbrella owns the format (json to stdout), the config on
+  // a pull-request run, and which lockfiles are scanned (every tracked one,
+  // by name; there is no directory walk and so no --recursive).
+  'osv-scanner': ['format', 'config', 'lockfile', 'timeout-seconds', 'timeout'],
 };
+
+/** The keys reserved under options because they name conductor's own time limit. */
+const CONDUCTOR_SETTING_KEYS: ReadonlySet<string> = new Set(['timeout-seconds', 'timeout']);
 
 export type OptionValue = string | number | boolean | Array<string | number>;
 
@@ -160,7 +218,26 @@ export interface GatePolicy {
   args?: string[];
   /** Handed to the gate unchanged. */
   options: Record<string, OptionValue>;
+  /**
+   * The vulnerabilities gate only, and always set there: whether a finding
+   * that is also on the base branch blocks (`block`, the default when the key
+   * is absent) or is reported without blocking (`report`). Gate-level beside
+   * `enforce`, never under `options`, which are a pure passthrough. Absent on
+   * every other gate; a reader of an absent value treats it as `block`.
+   */
+  presentOnBase?: PresentOnBase;
+  /**
+   * conductor's own time limit for this gate, in whole seconds (10 to 21600,
+   * the schema's bounds). Set only when the policy names the key; absent
+   * means the product's profile default (src/products.ts). Gate-level beside
+   * `enforce`, never under `options`. Resolved, with the test hook, by
+   * `resolveTimeLimit` in src/gate-runner.ts and nowhere else.
+   */
+  timeoutSeconds?: number;
 }
+
+/** The two values of the vulnerabilities gate's present-on-base key. */
+export type PresentOnBase = 'block' | 'report';
 
 export interface Policy {
   version: 1;
@@ -172,6 +249,19 @@ export class PolicyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PolicyError';
+  }
+}
+
+/**
+ * There is no policy file on disk at all (ENOENT, and nothing else). A
+ * PolicyError, so every caller treats it as before; the run command reads
+ * the subclass to say, in the Actions step summary, that the workflow is
+ * present and checks nothing.
+ */
+export class MissingPolicyError extends PolicyError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingPolicyError';
   }
 }
 
@@ -228,15 +318,24 @@ function describeErrors(errors: ValidateFunction['errors'], source: string): str
  * Why one reserved key is reserved.
  *
  * The general sentence, at the bottom, is that the umbrella writes that exact
- * flag itself, and it is true of most of these keys. Three of them are
- * reserved for other reasons, and a message giving the wrong reason sends
- * somebody to the wrong fix: they go looking in the command line for a flag
- * the umbrella never writes, find nothing, and conclude the rejection is a
- * bug in this tool. A test in policy.test.ts derives the flags gateArgs
- * actually writes and holds this list of exceptions to exactly those three,
- * so a fourth cannot be added without saying why.
+ * flag itself, and it is true of most of these keys. Two keys are reserved
+ * although the umbrella writes no such flag, and that is what
+ * policy.test.ts pins: format on vault-guard, and base on intent-guard. The
+ * test derives the flags gateArgs actually writes and holds that
+ * reserved-without-writing list to exactly those two, so another one cannot
+ * be added without saying why. trust-base, and base on dep-guard, get their
+ * own messages as well, because the umbrella writes those flags only on some
+ * runs and the general sentence would send somebody looking for a flag that
+ * is not on the command line of the run they are debugging.
  */
-function reservedReason(product: Product, key: string): string {
+function reservedReason(product: Product, role: GateRole, key: string): string {
+  if (CONDUCTOR_SETTING_KEYS.has(key)) {
+    return key === 'timeout-seconds'
+      ? "timeout-seconds is conductor's own limit for this gate. Set it beside enforce, as " +
+          `gates.${role}.timeout-seconds, not under options.`
+      : "This gate has no --timeout flag; conductor's own limit is " +
+          `gates.${role}.timeout-seconds, beside enforce.`;
+  }
   if (key === 'trust-base') {
     return (
       'That flag says where a gate reads its rules from, and on a pull-request run the umbrella ' +
@@ -255,9 +354,13 @@ function reservedReason(product: Product, key: string): string {
   }
   if (product === 'dep-guard' && key === 'base') {
     return (
-      'The umbrella never passes --base to this gate; it passes --staged, and a base here ' +
-      'would fight it over which change set is being scanned. Use the umbrella own --staged, ' +
-      'or leave it off to scan the working tree.'
+      'On a pull-request run the umbrella writes --base to this gate itself, pointing at the ' +
+      'same ref as --trust-base, so a value here would be a second writer of the flag that ' +
+      'decides what changed. Otherwise the umbrella passes --staged on a staged run, and a ' +
+      "base here would fight it: dep-guard's own CLI refuses --staged and --base together. On " +
+      'a plain run the umbrella passes neither flag, and a base here would silently decide ' +
+      'what that run compares dependencies against, without going through the trust base the ' +
+      'umbrella itself decided. Leave it off; the umbrella decides it either way.'
     );
   }
   if (product === 'vault-guard' && key === 'format') {
@@ -267,11 +370,63 @@ function reservedReason(product: Product, key: string): string {
       'parser. The report format is chosen with the umbrella own --format.'
     );
   }
+  const external = EXTERNAL_RESERVED_REASONS[product]?.[key];
+  if (external !== undefined) {
+    return `The umbrella passes --${key} to ${product} itself. ${external}`;
+  }
   return (
     `The umbrella passes that flag to ${product} itself, and two writers of one flag ` +
     'would resolve differently depending on that CLI argument parser.'
   );
 }
+
+/**
+ * Why each flag the umbrella writes for an external tool is the umbrella's.
+ * Every one of them is written; the sentence says what a second writer would
+ * break, which for these tools is a verdict rather than a formatting detail.
+ */
+const EXTERNAL_RESERVED_REASONS: Partial<Record<Product, Record<string, string>>> = {
+  gitleaks: {
+    'report-format':
+      'The report is parsed as JSON; another format would make every run unparseable.',
+    'report-path':
+      'The report goes to a file the umbrella owns and reads back; pointing it elsewhere would ' +
+      'leave the umbrella nothing to read.',
+    'exit-code':
+      'The umbrella moves the leak exit code to 3 because gitleaks also exits 1 on an error; ' +
+      'another value would make a crash read as a leak, or a leak read as clean.',
+    'log-opts':
+      'The umbrella scopes history to HEAD, or to base..HEAD on a pull request, so a secret on ' +
+      'another branch cannot redden this one. Narrow the scan in .gitleaks.toml instead.',
+    config:
+      'On a pull request the config is read from the base ref, so the pull request cannot ' +
+      'allowlist what it adds. Commit .gitleaks.toml instead.',
+    'gitleaks-ignore-path':
+      'On a pull request the ignore file is read from the base ref, so the pull request cannot ' +
+      'ignore the fingerprint of the leak it adds. Commit .gitleaksignore instead.',
+    'ignore-gitleaks-allow':
+      'On a pull request inline gitleaks:allow comments are ignored, because an inline allow ' +
+      'lives in the tree being judged and the pull request controls it. A legitimate allow ' +
+      'belongs in the base ref .gitleaks.toml allowlist or .gitleaksignore.',
+    redact:
+      'Findings reach a pull-request comment and a SARIF upload; the umbrella keeps secrets ' +
+      'redacted in the report it reads.',
+    'no-banner': 'The banner is noise on stderr, which the report shows when a gate fails.',
+    'log-level':
+      'The umbrella depends on gitleaks ERR lines to tell a failed scan from a clean one: gitleaks ' +
+      'reports a git failure as exit 0 with an empty report. A lower level would silence them and ' +
+      'turn a scan that never happened into a pass, so the umbrella pins it at info.',
+  },
+  'osv-scanner': {
+    format: 'The output is parsed as JSON from stdout; another format would make every run unparseable.',
+    config:
+      'On a pull request the config is read from the base ref, so the pull request cannot ' +
+      'ignore the advisory it introduces. Commit osv-scanner.toml instead.',
+    lockfile:
+      'The umbrella hands osv-scanner every tracked lockfile by name, so no lockfile is left ' +
+      'out by a policy line or by a .gitignore entry.',
+  },
+};
 
 /**
  * Parses and validates policy YAML.
@@ -323,9 +478,21 @@ export function parsePolicy(text: string, source: string): Policy {
       if (RESERVED_OPTIONS[product].includes(key)) {
         throw new PolicyError(
           `${source}: "${key}" under gates.${role}.options is reserved. ` +
-            reservedReason(product, key)
+            reservedReason(product, role, key)
         );
       }
+    }
+
+    // Only the vulnerabilities gate has a base comparison to apply the key to.
+    // On another gate it would read as a promise nothing keeps, so it is
+    // refused rather than ignored.
+    const presentOnBase = entry['present-on-base'] as PresentOnBase | undefined;
+    if (presentOnBase !== undefined && role !== 'vulnerabilities') {
+      throw new PolicyError(
+        `${source}: gates.${role}.present-on-base is set, but only the vulnerabilities gate ` +
+          '(osv-scanner) compares a pull request with its base, so the key has nothing to decide ' +
+          `on the ${role} gate. Remove it there.`
+      );
     }
 
     const command = entry.command as string | undefined;
@@ -354,6 +521,14 @@ export function parsePolicy(text: string, source: string): Policy {
       ...(command === undefined ? {} : { command }),
       ...(entry.args === undefined ? {} : { args: entry.args as string[] }),
       options,
+      // Absent means block: a policy written before the key existed blocks
+      // on every known vulnerability, so no policy is loosened by an upgrade.
+      ...(role === 'vulnerabilities' ? { presentOnBase: presentOnBase ?? 'block' } : {}),
+      // Only when the key is present: an absent key is the profile default,
+      // decided in resolveTimeLimit, never a value frozen in here.
+      ...(entry['timeout-seconds'] === undefined
+        ? {}
+        : { timeoutSeconds: entry['timeout-seconds'] as number }),
     };
   }
 
@@ -370,12 +545,17 @@ export function loadPolicy(repoRoot: string): Policy {
   let text: string;
   try {
     text = readFileSync(filePath, 'utf8');
-  } catch {
-    throw new PolicyError(
+  } catch (error) {
+    const message =
       `No ${POLICY_FILE_NAME} in ${repoRoot}. Run "conductor init" to write one. ` +
-        'The umbrella deliberately has no implicit default policy: a run that gates a commit ' +
-        'should be explainable from a file in the repository, not from a built-in.'
-    );
+      'The umbrella deliberately has no implicit default policy: a run that gates a commit ' +
+      'should be explainable from a file in the repository, not from a built-in.';
+    // Only a file that is not there is "missing". One that is there and
+    // cannot be read (permissions, a directory at that name) keeps the same
+    // sentence and is not told to run init.
+    throw (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+      ? new MissingPolicyError(message)
+      : new PolicyError(message);
   }
   return parsePolicy(text, POLICY_FILE_NAME);
 }
@@ -439,18 +619,76 @@ export function enabledGates(policy: Policy): GatePolicy[] {
 }
 
 /**
+ * Flags that take NO value, per product, read from each gate's own `--help`
+ * (osv-scanner 2.4.0 `scan source`, gitleaks 8.30.1 `git`, dep-guard 0.17.0
+ * and vault-guard 1.12.1 `scan`, intent-guard 1.10.2 `check`, and 1.10.3
+ * `check` again for issue 161, which lists the same flags). Two readers:
+ *
+ *  - gateArgEntries in resolve.ts: the word after one of these is NOT its
+ *    value, so `osv-scanner scan source -r .` keeps `.` as a positional scan
+ *    target (re-review 2026-10-28, R1). Any flag not listed stays
+ *    fail-closed there: the word after it is read as its value. A wrong
+ *    entry would let a value be read as a positional, which leaves a
+ *    directory unvetted, so entries come only from a gate's own help text.
+ *  - renderOptionFlags below: a `true` option whose gate lists `--no-<key>`
+ *    and not `--<key>` is not rendered (issue 161).
+ */
+export const NO_VALUE_FLAGS: Record<Product, readonly string[]> = {
+  'osv-scanner': [
+    '-r', '--recursive', '--no-ignore', '--include-git-root', '--serve', '--offline',
+    '--offline-vulnerabilities', '--download-offline-databases', '--no-resolve',
+    '--allow-no-lockfiles', '--all-packages', '--all-vulns',
+    '--experimental-flag-deprecated-packages', '--experimental-no-default-plugins', '-h', '--help',
+  ],
+  gitleaks: [
+    '-v', '--verbose', '--pre-commit', '--staged', '--ignore-gitleaks-allow', '--no-banner',
+    '--no-color', '--redact', '-h', '--help',
+  ],
+  'dep-guard': ['--staged', '--online', '--no-online', '-h', '--help'],
+  'vault-guard': ['--staged', '-h', '--help'],
+  'intent-guard': ['--staged', '--no-require-frozen', '--log', '--json', '-h', '--help', '-v', '--version'],
+};
+
+/**
+ * Whether `--<key>` is a spelling the gate does not have while `--no-<key>`
+ * is: its own help lists only the negation. The gate's default for such a
+ * flag is then on (a `--no-` flag exists to turn a default off), so a policy
+ * value `true` asks for exactly the default, and rendering it would hand the
+ * gate an option it refuses (issue 161: intent-guard 1.10.3 `check
+ * --require-frozen` exits 1 with "unknown option", which every directly
+ * spawned run reported as unparseable output).
+ *
+ * General across gates, not an intent-guard case: gitleaks `banner` and
+ * `color` and osv-scanner `ignore` and `resolve` take the same path. The
+ * premise is the table's: NO_VALUE_FLAGS lists only value-less flags, so
+ * this reads "the gate has a value-less --no-<key> and no value-less
+ * --<key>". A gate with a VALUED --<key> beside a value-less --no-<key>
+ * would wrongly lose `true`; no gate has that shape today.
+ */
+function onlyNegatedSpelling(key: string, product: Product): boolean {
+  const known = NO_VALUE_FLAGS[product];
+  return known.includes(`--no-${key}`) && !known.includes(`--${key}`);
+}
+
+/**
  * Renders a passthrough option bag as child-process arguments.
  *
  * Keys are sorted so two policy files that differ only in key order produce
  * the same command line, which is what makes a run reproducible and a
  * report diffable.
+ *
+ * `product` is required so every caller renders what that gate accepts:
+ * `true` is `--key`, except where the gate's own help has only `--no-key`
+ * (onlyNegatedSpelling), where it is nothing.
  */
-export function renderOptionFlags(options: Record<string, OptionValue>): string[] {
+export function renderOptionFlags(options: Record<string, OptionValue>, product: Product): string[] {
   const args: string[] = [];
   for (const key of Object.keys(options).sort()) {
     const value = options[key];
     if (value === true) {
-      args.push(`--${key}`);
+      if (!onlyNegatedSpelling(key, product)) {
+        args.push(`--${key}`);
+      }
     } else if (value === false) {
       // Both dep-guard and intent-guard spell a negated boolean this way,
       // and it is commander's own convention, so it is the one negation

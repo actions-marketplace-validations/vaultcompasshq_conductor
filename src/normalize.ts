@@ -1,10 +1,12 @@
 // Turning each gate's own JSON into the internal envelope.
 //
-// Three separate functions rather than one table-driven mapper, because the
-// three shapes disagree in ways a table would have to paper over: one is a
-// flat findings array, one is nested by file, and the third is two
-// different streams (a change-budget evaluation and a scored drift rubric)
-// plus a gate status that can block for neither reason.
+// Separate functions rather than one table-driven mapper, because the
+// shapes disagree in ways a table would have to paper over: one is a flat
+// findings array, one is nested by file, the third is two different streams
+// (a change-budget evaluation and a scored drift rubric) plus a gate status
+// that can block for neither reason, and the two external tools' reports
+// (gitleaks, osv-scanner) carry no blocking flag at all, so whether they
+// block comes from the exit code the runner read.
 //
 // What every one of them refuses to do, in one place so it is reviewable:
 // invent a line number, invent a fingerprint, re-derive a severity a
@@ -13,6 +15,7 @@
 
 import { createHash } from 'node:crypto';
 
+import { appendAll } from './append-all.js';
 import {
   type Diagnostic,
   type Finding,
@@ -22,6 +25,7 @@ import {
   atOrAboveThreshold,
 } from './envelope.js';
 import type { GateRole, Product } from './policy.js';
+import { profileFor } from './products.js';
 
 const BLOCKING_MISMATCH = 'conductor/blocking-count-mismatch';
 const THRESHOLD_UNKNOWN = 'conductor/blocking-threshold-unknown';
@@ -155,13 +159,120 @@ function readDiagnostics(value: unknown, product: string, where: string): Diagno
   });
 }
 
-export function normalizeDepGuard(raw: unknown, version: string | null): NormalizedGateOutput {
+/**
+ * dep-guard's run-level `online` object (issue #72), read leniently.
+ *
+ * The object is gaining fields in a parallel dep-guard branch, so an
+ * installed dep-guard may send none of it, all of it, or a shape with the
+ * wrong field types. This is reporting, not judgment: a malformed value here
+ * must never turn into a could-not-run for the gate, so nothing here throws.
+ * Only the fields the umbrella actually displays are validated; a
+ * present-but-wrong-typed one of those invalidates the whole object, because
+ * there is nothing honest left to report from it once one claim is suspect.
+ *
+ * `enabled` is dep-guard's OWN statement about whether it actually ran
+ * online for this scan, which is a different question from whether the
+ * umbrella passed `--online`: dep-guard also turns online checks on from
+ * `"online": true` in `.dep-guard.json`, with no flag at all, so a
+ * config-driven run has `enabled: true` while the umbrella's own argv never
+ * saw `--online`. When this field is present and valid it wins over the
+ * flag; the flag is a fallback statement about what the umbrella asked for,
+ * never a claim about what dep-guard actually did.
+ */
+interface DepGuardOnlineInfo {
+  enabled?: boolean;
+  lookupsAttempted?: number;
+  lookupsSkippedByDeadline?: number;
+}
+
+function readOnlineInfo(value: unknown): DepGuardOnlineInfo | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const info: DepGuardOnlineInfo = {};
+  if (value.enabled !== undefined) {
+    if (typeof value.enabled !== 'boolean') {
+      return null;
+    }
+    info.enabled = value.enabled;
+  }
+  if (value.lookupsAttempted !== undefined) {
+    if (typeof value.lookupsAttempted !== 'number' || !Number.isFinite(value.lookupsAttempted)) {
+      return null;
+    }
+    info.lookupsAttempted = value.lookupsAttempted;
+  }
+  if (value.lookupsSkippedByDeadline !== undefined) {
+    if (
+      typeof value.lookupsSkippedByDeadline !== 'number' ||
+      !Number.isFinite(value.lookupsSkippedByDeadline)
+    ) {
+      return null;
+    }
+    info.lookupsSkippedByDeadline = value.lookupsSkippedByDeadline;
+  }
+  return info;
+}
+
+/**
+ * One suppression count as a gate reported it, or null for "not reported".
+ *
+ * Every normalizer puts its gate's counts in `run.details.suppressions`,
+ * keyed by the mechanism that did the suppressing, and `null` in place of the
+ * object for a gate that reports no such count (issue 142). An object rather
+ * than loose scalars, so the text report's facts line, which prints scalars
+ * only, does not change. Never 0 for a count nobody stated: a consumer
+ * comparing two runs reads 0 as "nothing is silenced".
+ */
+function reportedCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** How many manifests a gate that could not finish says it judged, each only when it is a count. */
+export interface ManifestCounts {
+  found?: number;
+  judged?: number;
+  notJudged?: number;
+}
+
+/**
+ * `run.manifests` of a gate's own report, for display beside partial results
+ * (src/gate-runner.ts#readPartialReport), or null when none of it can be read.
+ * Read leniently, like `online` above: reporting, never judgment. A field that
+ * is not a count is left out. `notJudged` is a count, or an object with one.
+ */
+export function readManifestCounts(raw: unknown): ManifestCounts | null {
+  const run = isRecord(raw) ? raw.run : undefined;
+  const manifests = isRecord(run) ? run.manifests : undefined;
+  if (!isRecord(manifests)) {
+    return null;
+  }
+  const found = reportedCount(manifests.found);
+  const judged = reportedCount(manifests.judged);
+  const notJudged = reportedCount(isRecord(manifests.notJudged) ? manifests.notJudged.count : manifests.notJudged);
+  if (found === null && judged === null && notJudged === null) {
+    return null;
+  }
+  return {
+    ...(found === null ? {} : { found }),
+    ...(judged === null ? {} : { judged }),
+    ...(notJudged === null ? {} : { notJudged }),
+  };
+}
+
+export function normalizeDepGuard(
+  raw: unknown,
+  version: string | null,
+  /** Whether the umbrella passed --online to dep-guard, read from its own argv. */
+  onlineRequested = false
+): NormalizedGateOutput {
   const product = 'dep-guard';
   const root = needRecord(raw, product, 'the output');
   const run = needRecord(root.run, product, 'run');
   const threshold = optionalString(run.failOn, product, 'run.failOn') ?? null;
   const trustBase = readTrustBase(root.trustBase, product);
   const diagnostics: Diagnostic[] = [];
+  const onlineInfo = readOnlineInfo(run.online);
 
   const findings: Finding[] = needArray(root.findings, product, 'findings').map((entry, index) => {
     const where = `findings[${index}]`;
@@ -205,6 +316,15 @@ export function normalizeDepGuard(raw: unknown, version: string | null): Normali
     diagnostics
   );
 
+  // dep-guard's own three (its output-sarif.ts): findings its baseline removed,
+  // findings its ignorePaths removed, and package names an allow entry cleared.
+  // The third is a count of packages, not of findings, hence its key.
+  const suppressions = {
+    baseline: reportedCount(root.suppressed),
+    ignorePaths: reportedCount(root.ignored),
+    allowedPackages: reportedCount(root.allowed),
+  };
+
   return {
     findings,
     // Third gate, same key, same two fields read. dep-guard carries three
@@ -217,12 +337,35 @@ export function normalizeDepGuard(raw: unknown, version: string | null): Normali
       suppressed: typeof root.suppressed === 'number' ? root.suppressed : 0,
       ignored: typeof root.ignored === 'number' ? root.ignored : 0,
       // Diagnostics never move dep-guard's own exit code, so they stay out
-      // of findings[] here too rather than becoming pseudo-findings.
+      // of findings[] here too rather than becoming pseudo-findings. An
+      // installed dep-guard old enough to have no `run.online` object, or
+      // one whose online object says the budget ran out, raises its own
+      // online-deadline-exceeded diagnostic here, and it is carried through
+      // unchanged rather than the umbrella minting a second note about the
+      // same event (issue #72 fix round: dep-guard's own diagnostic already
+      // names the count, so nothing here duplicates it).
       diagnostics: readDiagnostics(run.diagnostics, product, 'run.diagnostics'),
       details: {
         mode: run.mode ?? null,
         corpusBuiltAt: run.corpusBuiltAt ?? null,
         lockfileFormat: run.lockfileFormat ?? null,
+        // dep-guard's own `enabled` claim wins whenever the online object is
+        // present and valid: dep-guard can turn online checks on from
+        // ".dep-guard.json"'s own "online" key with no flag at all, so the
+        // umbrella's argv does not always know the true answer. Only when
+        // there is no trustworthy claim to read does this fall back to
+        // stating what the umbrella itself asked for, worded so it is never
+        // mistaken for a claim about what dep-guard actually did.
+        ...(onlineInfo?.enabled === undefined
+          ? { 'online-flag': onlineRequested ? 'passed' : 'not passed' }
+          : { online: onlineInfo.enabled }),
+        ...(onlineInfo?.lookupsAttempted === undefined
+          ? {}
+          : { lookups: onlineInfo.lookupsAttempted }),
+        ...(onlineInfo?.lookupsSkippedByDeadline === undefined
+          ? {}
+          : { 'skipped-by-deadline': onlineInfo.lookupsSkippedByDeadline }),
+        suppressions,
       },
     },
     diagnostics,
@@ -336,6 +479,21 @@ export function normalizeVaultGuard(raw: unknown, version: string | null): Norma
     diagnostics
   );
 
+  // vault-guard omits baseline_suppressed when it is zero, and from 1.5.0
+  // writes inline_suppressed on every run. So an absent baseline count is a
+  // zero it stated only when the inline count is there; without that, nothing
+  // was said. ignoredFiles counts FILES its config's ignore list dropped, not
+  // findings, which is why the text report still says "ignored not reported".
+  const inline = reportedCount(run.inline_suppressed);
+  const suppressions = {
+    baseline:
+      run.baseline_suppressed === undefined && inline !== null
+        ? 0
+        : reportedCount(run.baseline_suppressed),
+    inline,
+    ignoredFiles: reportedCount(run.config_ignored_files),
+  };
+
   return {
     findings,
     // vault-guard 1.7.0 puts its pull-request summary at the TOP LEVEL, the
@@ -349,10 +507,12 @@ export function normalizeVaultGuard(raw: unknown, version: string | null): Norma
     run: {
       failOn: threshold,
       suppressed: typeof run.baseline_suppressed === 'number' ? run.baseline_suppressed : 0,
-      // vault-guard does not report an ignore count separately; ignored
-      // files never reach the output at all. Reporting 0 here would claim a
-      // fact the gate did not state, so the report says "not reported"
-      // instead, driven by this null.
+      // vault-guard reports no count of ignored FINDINGS (config_ignored_files
+      // counts files, and is carried in `suppressions` below), so 0
+      // is a placeholder and not a claim that nothing was ignored. What makes
+      // the report say "ignored not reported" is not this number: it is
+      // `ignoredReported: false` in `details` below, which output-text.ts and
+      // the summary line read in its place.
       ignored: 0,
       // vault-guard's diagnostics carry a context object rather than a
       // message, so the context is rendered as one. Validated the same way
@@ -372,7 +532,18 @@ export function normalizeVaultGuard(raw: unknown, version: string | null): Norma
       details: {
         filesScanned: run.files_scanned ?? null,
         patternsActive: run.patterns_active ?? null,
+        // Matches vault-guard declined as placeholders (issue vault-guard
+        // 276): a count the gate reports from 1.13.4 on, never a value or a
+        // location. null on an older gate, which has no such field, so the
+        // report does not print a zero no gate stated.
+        placeholderSkips:
+          typeof run.placeholder_skips === 'number' &&
+          Number.isSafeInteger(run.placeholder_skips) &&
+          run.placeholder_skips >= 0
+            ? run.placeholder_skips
+            : null,
         ignoredReported: false,
+        suppressions,
       },
     },
     diagnostics,
@@ -399,6 +570,60 @@ const DRIFT_SEVERITY: Record<string, Severity> = {
   info: 'low',
   proceed: 'info',
 };
+
+/**
+ * intent-guard's own namespace for its advance-notice warnings, not the
+ * umbrella's: the umbrella never mints a `conductor/` id for this, because
+ * the statement being relayed is entirely intent-guard's own (see AGENTS.md
+ * on the umbrella's fixed set of ids).
+ */
+export const INTENT_WARNING = 'intent-guard/warning';
+
+/**
+ * intent-guard 1.7.0's own advance notice that a frozen contract's
+ * `protected_paths` or `allowed_paths` carries an entry no git path can
+ * ever match (a leading slash, an empty path segment, and the like), read
+ * from the optional `warnings` array. 1.7.0 warns about this; 2.0.0 turns it
+ * into a blocking reason (intent-guard's own budget-paths.ts).
+ *
+ * Tolerant on purpose, unlike everything else this file validates: this is
+ * reporting, never judgment, so a shape an installed intent-guard did not
+ * send correctly must never turn into a could-not-run for the gate. Absent
+ * (1.6.0 and earlier, which never sent this field) means none. A value that
+ * is not an array, or an array holding even one non-string entry, is
+ * ignored outright rather than partially read: half-reading it would print
+ * some warnings and silently drop others, which is worse than saying
+ * nothing until the shape is understood again.
+ */
+function readIntentWarnings(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.every((entry) => typeof entry === 'string') ? (raw as string[]) : [];
+}
+
+/**
+ * intent-guard 1.6.0 (issue #34) caps a constraint finding at advisory when
+ * its `source` is a prose rules file (CLAUDE.md, AGENTS.md, GEMINI.md,
+ * cursor rules): a strong match is still reported, but it never raises
+ * `constraint_violation`, `criticalViolated`, or the gate's own exit code.
+ *
+ * `finding_details` carries no field saying so. `strength` is "strong" for a
+ * capped prose match exactly the same as an uncapped one, and the
+ * constraint's `source` is never carried onto the finding at all. The ONLY
+ * surviving signal is this literal prefix, which intent-guard's own drift.ts
+ * puts on the message for this one case.
+ *
+ * THIS IS NOT A SAFETY NET. Nothing in this repository detects an upstream
+ * rewording of that prefix: there is no test against the live binary, only
+ * a static fixture capture, so a wording change in a future intent-guard
+ * release would silently stop matching here and a capped finding would go
+ * back to rendering as blocking with no warning anywhere in this report or
+ * in CI. Filed upstream as intent-guard #114, asking for a machine-readable
+ * per-finding field so this can stop keying on message text; this constant
+ * is the interim measure until that lands, not a substitute for it.
+ */
+const ADVISORY_CONSTRAINT_PREFIX = 'advisory ';
 
 /**
  * The three ways the intent gate can block on the STATE of the contract
@@ -507,10 +732,18 @@ function readTrustBase(
 export function normalizeIntentGuard(raw: unknown, version: string | null): NormalizedGateOutput {
   const product = 'intent-guard';
   const root = needRecord(raw, product, 'the output');
-  if (root.status !== 'blocked' && root.status !== 'ok') {
-    fail(product, 'status', 'either "ok" or "blocked"');
+  // "skipped" is accepted ahead of the gate using it (issue 103): intent-guard
+  // 1.10.4 says "nothing was checked" as status ok plus skipReason, because
+  // anything else would have been unparseable to every conductor up to this
+  // one, and a later release can move to a status of its own once its pin
+  // floor is above this version. It is the one value added; every other
+  // status is still refused, and readSkipReason refuses a skipped status
+  // that names no reason or that carries a finding.
+  if (root.status !== 'blocked' && root.status !== 'ok' && root.status !== 'skipped') {
+    fail(product, 'status', 'one of "ok", "blocked" or "skipped"');
   }
   const trustBase = readTrustBase(root.trustBase, product);
+  const warnings = readIntentWarnings(root.warnings);
 
   const findings: Finding[] = [];
   const budget = root.budget === undefined ? undefined : needRecord(root.budget, product, 'budget');
@@ -575,6 +808,12 @@ export function normalizeIntentGuard(raw: unknown, version: string | null): Norm
     const where = `drift.finding_details[${index}]`;
     const detail = needRecord(rawDetail, product, where);
     const category = needString(detail.category, product, `${where}.category`);
+    const message = needString(detail.message, product, `${where}.message`);
+
+    // See ADVISORY_CONSTRAINT_PREFIX. A capped finding never contributed to
+    // driftAction, so it must not inherit that action's blocking flag or
+    // severity the way every other drift finding here does (issue #34).
+    const advisoryCapped = category === 'constraint_violation' && message.startsWith(ADVISORY_CONSTRAINT_PREFIX);
 
     findings.push({
       schemaVersion: 1,
@@ -584,10 +823,10 @@ export function normalizeIntentGuard(raw: unknown, version: string | null): Norm
       // rule id that contains a user's sentence is not a rule id. The full
       // value goes in details.
       ruleId: `intent-guard/drift.${category}`,
-      severity: DRIFT_SEVERITY[driftAction] ?? 'info',
+      severity: advisoryCapped ? 'low' : (DRIFT_SEVERITY[driftAction] ?? 'info'),
       severityIsDerived: true,
-      blocking: driftBlocks,
-      message: needString(detail.message, product, `${where}.message`),
+      blocking: advisoryCapped ? false : driftBlocks,
+      message,
       // No paths subject: `matched` here is "tokens or paths", so treating
       // it as a path list would sometimes point at a file that does not
       // exist. It stays in details, where it is not claiming to be a location.
@@ -669,6 +908,8 @@ export function normalizeIntentGuard(raw: unknown, version: string | null): Norm
     }
   }
 
+  const skipReason = readSkipReason(root, findings, product);
+
   return {
     findings,
     ...(trustBase === undefined ? {} : { trustBase }),
@@ -679,7 +920,10 @@ export function normalizeIntentGuard(raw: unknown, version: string | null): Norm
       failOn: null,
       suppressed: 0,
       ignored: 0,
-      diagnostics: [],
+      // intent-guard's own advance-notice warnings (1.7.0's budget-path
+      // deprecation notes). Reporting, never a finding: no severity, no
+      // fingerprint, no blocking flag, and no effect on the exit code.
+      diagnostics: warnings.map((message) => ({ code: INTENT_WARNING, message })),
       details: {
         contractFound: root.contractFound ?? null,
         contractFrozen: root.contractFrozen ?? null,
@@ -688,19 +932,639 @@ export function normalizeIntentGuard(raw: unknown, version: string | null): Norm
         driftCategories: drift?.categories ?? null,
         budgetAction: budget?.action ?? null,
         reasons,
+        // Present only when the gate said it checked nothing. The report
+        // surfaces read it through intentCheckedNothing in output-text.ts.
+        ...(skipReason === null ? {} : { skipReason }),
+        // intent-guard reports no suppression count.
+        suppressions: null,
       },
     },
     diagnostics: [],
   };
 }
 
+/**
+ * The gate's own statement that it checked nothing, or null (issue 103).
+ *
+ * intent-guard 1.10.4 puts a top-level `skipReason` string on a result whose
+ * status is still "ok" when require-frozen is off and there is no contract;
+ * a future status "skipped" means the same. Read only on those two
+ * statuses: a blocked result stays blocked whatever else it says, which is
+ * the fail-closed reading of a contradiction. An empty string is no reason.
+ *
+ * Refused as unparseable, never guessed at: a skipReason that is not a
+ * string, a status "skipped" that names no reason, and a skip that carries
+ * any finding. "Nothing was checked" beside a finding is a contradiction,
+ * and reading it as a skip would hide the finding, so the gate is reported
+ * as one whose output could not be read.
+ */
+function readSkipReason(
+  root: Record<string, unknown>,
+  findings: readonly Finding[],
+  product: string
+): string | null {
+  if (root.status === 'blocked') {
+    return null;
+  }
+  const said = optionalString(root.skipReason ?? undefined, product, 'skipReason');
+  const reason = said === undefined || said === '' ? null : said;
+  if (root.status === 'skipped' && reason === null) {
+    fail(product, 'skipReason', 'a non-empty string when status is "skipped"');
+  }
+  if (reason !== null && findings.length > 0) {
+    fail(product, 'findings', 'empty when the gate says it checked nothing (skipReason)');
+  }
+  return reason;
+}
+
+// -- gitleaks (external, git history mode) -------------------------------
+//
+// The report is a JSON array written to a file, one entry per leak, with
+// the field names in tests/fixtures/README.md. gitleaks has no severity of
+// its own: a rule matched or it did not. So every finding is `high`, marked
+// derived, and whether it blocks comes from the exit code the runner read
+// (3, the leak code the umbrella moves it to), not from anything in the
+// entry.
+//
+// NEVER CARRIED: Secret, Match and Line. The umbrella passes --redact, but a
+// report can be unredacted if a tool changes or a policy finds a way round
+// it, and this report is posted to a pull request and uploaded as SARIF.
+// Neither Email nor Author is carried: who made the commit has no bearing on
+// fixing a leak, and a name or address would be published with it.
+//
+// ONE FINDING PER PLACE. The umbrella asks git for each merge's first-parent
+// diff (--diff-merges=first-parent) so a secret added inside a merge is seen,
+// and under an Actions-style merge that shows a pull request's change twice:
+// in its own commit and in the merge. Entries sharing rule, file, line and
+// column collapse to the one with the earliest Date (the last in report
+// order on a tie or a missing date, since git log lists newest first), and
+// the other commits are listed in details.alsoIn.
+
+export function normalizeGitleaks(
+  raw: unknown,
+  version: string | null,
+  blocked: boolean
+): NormalizedGateOutput {
+  const product = 'gitleaks';
+  const entries = needArray(raw, product, 'the report');
+  const byPlace = new Map<string, { finding: Finding; time: number; alsoIn: string[] }>();
+  entries.forEach((rawEntry, index) => {
+    const where = `report[${index}]`;
+    const entry = needRecord(rawEntry, product, where);
+    const rule = needString(entry.RuleID, product, `${where}.RuleID`);
+    const file = needString(entry.File, product, `${where}.File`);
+    // Required, and then floored like the columns below: SARIF 2.1.0 gives
+    // startLine a minimum of 1, so a line below 1 or not an integer is 1.
+    const startLine = needNumber(entry.StartLine, product, `${where}.StartLine`);
+    const line = Number.isInteger(startLine) && startLine >= 1 ? startLine : 1;
+    // Carried as gitleaks reports them, which is also what its own SARIF
+    // output uses. gitleaks 8.30.1 column numbers are not consistently 0- or
+    // 1-based across findings (one token at character 21 was reported at 22,
+    // another at character 15 at 15), so no correction is applied.
+    //
+    // BUT A COLUMN BELOW 1 IS NEVER CARRIED. The envelope's columns are
+    // 1-based and SARIF 2.1.0 gives startColumn and endColumn a minimum of 1,
+    // and gitleaks 8.30.1 writes "EndColumn": 0 on its private-key rule over
+    // a PEM file (tests/fixtures/gitleaks-8.30.1-private-key-endcolumn-zero.json),
+    // which made the SARIF file invalid and so refused by code scanning
+    // (audit 2026-10-18 B1). A start column below 1 becomes 1. The end column
+    // is kept only as an integer that is at least 1 and at least the start
+    // column, on a finding whose EndLine is absent or equals its StartLine:
+    // the subject carries no end line, so a region read from it ends on its
+    // start line, and an end column from a later line would mark the wrong
+    // span. Otherwise it is left out, which SARIF reads as "to the end of
+    // the line".
+    const column =
+      typeof entry.StartColumn === 'number' && Number.isInteger(entry.StartColumn) && entry.StartColumn >= 1
+        ? entry.StartColumn
+        : 1;
+    const oneLine = entry.EndLine === undefined || entry.EndLine === entry.StartLine;
+    const endColumn =
+      oneLine &&
+      typeof entry.EndColumn === 'number' &&
+      Number.isInteger(entry.EndColumn) &&
+      entry.EndColumn >= 1 &&
+      entry.EndColumn >= column
+        ? entry.EndColumn
+        : undefined;
+    const commit = optionalString(entry.Commit, product, `${where}.Commit`);
+    const date = optionalString(entry.Date, product, `${where}.Date`);
+    // gitleaks' own Fingerprint is commit:file:rule:line, identical across
+    // runs over the same history, so it is stable. Rebuilt in that shape if
+    // a report ever omits it.
+    const fingerprint =
+      optionalString(entry.Fingerprint, product, `${where}.Fingerprint`) ??
+      `${commit ?? ''}:${file}:${rule}:${line}`;
+    const finding: Finding = {
+      schemaVersion: 1,
+      product,
+      productVersion: version,
+      ruleId: `gitleaks/${rule}`,
+      severity: 'high',
+      severityIsDerived: true,
+      blocking: blocked,
+      message:
+        optionalString(entry.Description, product, `${where}.Description`) ?? `${rule} matched`,
+      subject: {
+        kind: 'location',
+        file,
+        line,
+        column,
+        ...(endColumn === undefined ? {} : { endColumn }),
+      },
+      fingerprint: { value: fingerprint, scope: product, stability: 'stable' },
+      details: {
+        ...(commit === undefined ? {} : { commit }),
+        ...(date === undefined ? {} : { date }),
+        ...(typeof entry.Entropy === 'number' ? { entropy: entry.Entropy } : {}),
+        ...(Array.isArray(entry.Tags) ? { tags: entry.Tags } : {}),
+      },
+    };
+    const place = JSON.stringify([rule, file, line, column]);
+    const time = date === undefined ? Number.NaN : Date.parse(date);
+    const seen = byPlace.get(place);
+    if (seen === undefined) {
+      byPlace.set(place, { finding, time, alsoIn: [] });
+      return;
+    }
+    // The later entry replaces the kept one unless both dates are known and
+    // it is strictly newer. So an earlier date wins, and on a tie or a
+    // missing date the LAST entry in report order wins: git log lists newer
+    // commits first, so the last is the oldest, never a synthetic merge.
+    const bothDated = !Number.isNaN(time) && !Number.isNaN(seen.time);
+    const replace = !bothDated || time <= seen.time;
+    const dropped = replace ? seen.finding : finding;
+    const droppedCommit = dropped.details.commit;
+    if (replace) {
+      seen.finding = finding;
+      seen.time = time;
+    }
+    if (typeof droppedCommit === 'string') {
+      seen.alsoIn.push(droppedCommit);
+    }
+  });
+  const kept = [...byPlace.values()].map(({ finding, alsoIn }) =>
+    alsoIn.length === 0 ? finding : { ...finding, details: { ...finding.details, alsoIn } }
+  );
+  // THE MERGE COPY ON A MOVED LINE IS NOT COLLAPSED, and that is deliberate
+  // (tests/fixtures/gitleaks-8.30.1-merge-doubled.json, measured on 8.30.1).
+  // When the base branch moved the lines above a pull request's secret, the
+  // merge's first-parent diff reports it at a different StartLine, so the two
+  // records differ in StartLine, Commit, Date, Message and Fingerprint and
+  // agree on RuleID, File, StartColumn, EndColumn and Entropy. Under --redact
+  // nothing in the record identifies the secret itself: Entropy is a
+  // character-frequency score, the same for any two secrets that are
+  // anagrams, so collapsing on it could fold two different leaks into one
+  // SARIF result. Each record is kept, and each names the other here, so a
+  // reader sees the likely pair without the report hiding either of them.
+  const shape = (finding: Finding): string | null => {
+    const subject = finding.subject;
+    return subject.kind === 'location' && typeof finding.details.entropy === 'number'
+      ? JSON.stringify([finding.ruleId, subject.file, subject.column, subject.endColumn ?? null, finding.details.entropy])
+      : null;
+  };
+  const findings: Finding[] = kept.map((finding) => {
+    const key = shape(finding);
+    const twins =
+      key === null
+        ? []
+        : kept
+            // A merge re-report is by definition another commit: two records
+            // of one shape in the same commit are two places, not a pair.
+            .filter(
+              (other) =>
+                other !== finding && shape(other) === key && other.details.commit !== finding.details.commit
+            )
+            .map((other) => other.fingerprint?.value)
+            .filter((value): value is string => value !== undefined);
+    return twins.length === 0 ? finding : { ...finding, details: { ...finding.details, possiblySameSecretAs: twins } };
+  });
+  return {
+    findings,
+    run: {
+      // Any match fails the gate: gitleaks has no threshold to report.
+      failOn: 'any',
+      suppressed: 0,
+      ignored: 0,
+      diagnostics: [],
+      // Both counts, labelled: the raw number of records in gitleaks' report,
+      // and the distinct places left after the merge collapse above. One
+      // unlabelled `entries` read as the finding count when it was not.
+      // gitleaks honours inline allow comments, an ignore file and a baseline,
+      // and its report counts none of them.
+      details: { 'entries-raw': entries.length, 'entries-distinct': findings.length, suppressions: null },
+    },
+    diagnostics: [],
+  };
+}
+
+// -- osv-scanner (external, known vulnerabilities) ------------------------
+//
+// `osv-scanner scan source --format json` prints results[] per lockfile,
+// packages[] per resolved package, vulnerabilities[] per advisory, and
+// groups[] that merge an advisory with its aliases and carry the highest
+// CVSS base score among them as `max_severity`, a string. Every field read
+// below was checked against the 2.6.0 capture (tests/fixtures/README.md).
+
+/** CVSS base score onto the shared four-level ladder, by the CVSS v3 bands. */
+export function cvssToSeverity(score: number | null): Severity {
+  if (score === null || Number.isNaN(score)) {
+    return 'medium';
+  }
+  if (score >= 9) {
+    return 'critical';
+  }
+  if (score >= 7) {
+    return 'high';
+  }
+  if (score >= 4) {
+    return 'medium';
+  }
+  return 'low';
+}
+
+function osvScore(vuln: Record<string, unknown>, groups: Record<string, unknown>[]): number | null {
+  const id = typeof vuln.id === 'string' ? vuln.id : '';
+  for (const group of groups) {
+    const ids = Array.isArray(group.ids) ? (group.ids as unknown[]) : [];
+    if (ids.includes(id) && typeof group.max_severity === 'string' && group.max_severity !== '') {
+      const score = Number(group.max_severity);
+      if (!Number.isNaN(score)) {
+        return score;
+      }
+    }
+  }
+  // No group score: fall back to the advisory database's own word, mapped
+  // to a representative score inside the matching band.
+  const specific = vuln.database_specific;
+  if (isRecord(specific) && typeof specific.severity === 'string') {
+    const word = specific.severity.toUpperCase();
+    if (word === 'CRITICAL') return 9.5;
+    if (word === 'HIGH') return 7.5;
+    if (word === 'MODERATE' || word === 'MEDIUM') return 5;
+    if (word === 'LOW') return 2;
+  }
+  return null;
+}
+
+/** Numeric parts of a version, for ordering; "0" and "4.0.0" both parse. */
+function versionParts(value: string): number[] {
+  return (value.match(/\d+/g) ?? []).map(Number);
+}
+
+function compareVersions(a: string, b: string): number {
+  const left = versionParts(a);
+  const right = versionParts(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const difference = (left[i] ?? 0) - (right[i] ?? 0);
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return 0;
+}
+
+/**
+ * The release that fixes this advisory for the INSTALLED version.
+ *
+ * An advisory can list several ranges for one package (nanoid's fixes at
+ * 3.3.16 for the 3.x line and 5.1.16 for 4.x and 5.x), so the first `fixed`
+ * event is not the answer: the fix is the one closing the range the
+ * installed version sits in. When no range can be shown to contain it, the
+ * lowest fix above the installed version is the next best statement; when
+ * there is none, no fix is claimed.
+ */
+function osvFixedVersion(
+  vuln: Record<string, unknown>,
+  name: string,
+  installed: string
+): string | undefined {
+  const affected = Array.isArray(vuln.affected) ? vuln.affected : [];
+  const candidates: string[] = [];
+  for (const entry of affected) {
+    if (!isRecord(entry)) continue;
+    if (isRecord(entry.package) && entry.package.name !== name) continue;
+    const ranges = Array.isArray(entry.ranges) ? entry.ranges : [];
+    for (const range of ranges) {
+      if (!isRecord(range) || !Array.isArray(range.events)) continue;
+      let introduced: string | undefined;
+      for (const event of range.events) {
+        if (!isRecord(event)) continue;
+        if (typeof event.introduced === 'string') {
+          introduced = event.introduced;
+        }
+        if (typeof event.fixed === 'string') {
+          candidates.push(event.fixed);
+          const inRange =
+            installed !== '' &&
+            (introduced === undefined || compareVersions(installed, introduced) >= 0) &&
+            compareVersions(installed, event.fixed) < 0;
+          if (inRange) {
+            return event.fixed;
+          }
+        }
+      }
+    }
+  }
+  const above = candidates
+    .filter((fixed) => installed === '' || compareVersions(fixed, installed) > 0)
+    .sort(compareVersions);
+  return above[0];
+}
+
+/**
+ * osv-scanner writes every manifest path absolute, whatever scan root or
+ * relative --lockfile path it is given, so in CI it names the runner's
+ * checkout. Made relative to the first root that contains it; left as it is
+ * when none does, rather than guessed.
+ */
+function relativeToRoots(file: string, roots: readonly string[]): string {
+  for (const root of roots) {
+    const prefix = root.endsWith('/') ? root : `${root}/`;
+    if (file.startsWith(prefix)) {
+      return file.slice(prefix.length);
+    }
+  }
+  return file;
+}
+
+/**
+ * The vulnerabilities summary line's lockfile fact (issue #72): the count and
+ * names of the lockfiles the UMBRELLA handed osv-scanner with --lockfile,
+ * never osv-scanner's own results[], which 2.x prints only for a source with
+ * findings. A clean scan of one lockfile and a run that scanned none both
+ * have results: [], and only this list tells them apart.
+ *
+ * A file in `emptied` (osv-scanner read no packages from it, audit finding
+ * F2) is marked in place, so the count never reads as that many files read.
+ */
+export function describeLockfiles(
+  lockfiles: readonly string[],
+  emptied: ReadonlySet<string> = new Set()
+): string {
+  const named = lockfiles.map((file) => (emptied.has(file) ? `${file} [no packages read]` : file));
+  return lockfiles.length === 0 ? '0' : `${lockfiles.length} (${named.join(', ')})`;
+}
+
+/**
+ * The advisories osv-scanner.toml filtered out of this run, read from
+ * osv-scanner's stderr, the only place it says so.
+ *
+ * Measured on 2.4.0 (tests/fixtures/osv-scanner-2.4.0-filtered.stderr.txt):
+ * the JSON carries no trace of a filtered advisory at all, while stderr
+ * prints one "<id> and N alias(es) have been filtered out because: <reason>"
+ * line per advisory PER LOCKFILE, then "Filtered N vulnerabilities from
+ * output", where N counts the same way (two ignored advisories in two
+ * lockfiles print 4). The ignoreUntil expiry is printed nowhere, so it is
+ * never claimed here.
+ *
+ * Annotation only, never a verdict: the count and the ids feed the report's
+ * suppressed number and one run fact, and nothing reads them for a decision.
+ * A stderr without the count line (a policy that lowers osv-scanner's
+ * verbosity) gives null, and the caller keeps the old 0.
+ */
+export interface OsvSuppressions {
+  count: number;
+  /** Distinct ids in first-seen order, each with the reason osv printed. */
+  ids: Array<{ id: string; reason: string }>;
+}
+
+const OSV_FILTERED_COUNT = /^Filtered (\d+) vulnerabilit(?:y|ies) from output$/;
+// The id is restricted to an advisory id's shape. osv-scanner prints a
+// reason from osv-scanner.toml verbatim, newlines and escape bytes included
+// (measured on 2.4.0), so a reason can forge what looks like a second line;
+// an id that is not id-shaped is not read at all, and every id that is still
+// goes through the same cleaner as the reason.
+const OSV_FILTERED_ID = /^([A-Za-z0-9._:-]+) and \d+ alias(?:es)? ha(?:s|ve) been filtered out because: (.*)$/;
+
+/** Printable ASCII only, capped: the reason is text from the repository's own config. */
+function cleanReason(reason: string): string {
+  const printable = reason.replace(/[^\x20-\x7e]/g, '').trim();
+  return printable.length <= 80 ? printable : `${printable.slice(0, 80)}...`;
+}
+
+export function osvSuppressions(stderr: string): OsvSuppressions | null {
+  let count: number | null = null;
+  const ids: OsvSuppressions['ids'] = [];
+  for (const raw of stderr.split('\n')) {
+    const line = raw.trim();
+    const total = OSV_FILTERED_COUNT.exec(line);
+    if (total !== null) {
+      // A count that is not a safe integer is not a count (a 400-digit one
+      // printed as "suppressed Infinity"); it is ignored like a missing one.
+      const value = Number(total[1]);
+      if (Number.isSafeInteger(value)) {
+        count = value;
+      }
+      continue;
+    }
+    const one = OSV_FILTERED_ID.exec(line);
+    const id = one === null ? '' : cleanReason(one[1] as string);
+    if (one !== null && id !== '' && !ids.some((entry) => entry.id === id)) {
+      ids.push({ id, reason: cleanReason(one[2] as string) });
+    }
+  }
+  return count === null ? null : { count, ids };
+}
+
+/** osv-scanner's `dependency_groups` on a package (2.4.0 writes ["dev"]), read leniently. */
+function osvDependencyGroups(entry: Record<string, unknown>): string[] | undefined {
+  const groups = entry.dependency_groups;
+  return Array.isArray(groups) && groups.every((group) => typeof group === 'string')
+    ? (groups as string[])
+    : undefined;
+}
+
+export function normalizeOsvScanner(
+  raw: unknown,
+  version: string | null,
+  blocked: boolean,
+  /** The scan root as a path osv-scanner may have printed it, in any spelling. */
+  roots: readonly string[] = [],
+  /** The lockfiles the umbrella passed with --lockfile, repository-relative. */
+  lockfiles: readonly string[] = [],
+  /** osv-scanner's stderr, read only for the osv-scanner.toml suppressions it names. */
+  stderr = ''
+): NormalizedGateOutput {
+  const product = 'osv-scanner';
+  const top = needRecord(raw, product, 'the output');
+  const results = needArray(top.results, product, 'results');
+  const findings: Finding[] = [];
+  const otherVerdicts: string[] = [];
+  for (const [ri, rawResult] of results.entries()) {
+    const resultWhere = `results[${ri}]`;
+    const result = needRecord(rawResult, product, resultWhere);
+    const source = needRecord(result.source, product, `${resultWhere}.source`);
+    const manifest = relativeToRoots(
+      needString(source.path, product, `${resultWhere}.source.path`),
+      roots
+    );
+    const packages = needArray(result.packages, product, `${resultWhere}.packages`);
+    for (const [pi, rawPackage] of packages.entries()) {
+      const packageWhere = `${resultWhere}.packages[${pi}]`;
+      const entry = needRecord(rawPackage, product, packageWhere);
+      const pkg = needRecord(entry.package, product, `${packageWhere}.package`);
+      const name = needString(pkg.name, product, `${packageWhere}.package.name`);
+      const installed = optionalString(pkg.version, product, `${packageWhere}.package.version`) ?? '';
+      const ecosystem = optionalString(pkg.ecosystem, product, `${packageWhere}.package.ecosystem`);
+      const dependencyGroups = osvDependencyGroups(entry);
+      appendAll(otherVerdicts, osvOtherVerdicts(entry, pkg, `${name}@${installed}`));
+      const groups = (
+        entry.groups === undefined ? [] : needArray(entry.groups, product, `${packageWhere}.groups`)
+      ).filter(isRecord);
+      const vulns =
+        entry.vulnerabilities === undefined
+          ? []
+          : needArray(entry.vulnerabilities, product, `${packageWhere}.vulnerabilities`);
+      for (const [vi, rawVuln] of vulns.entries()) {
+        const where = `${packageWhere}.vulnerabilities[${vi}]`;
+        const vuln = needRecord(rawVuln, product, where);
+        const id = needString(vuln.id, product, `${where}.id`);
+        const score = osvScore(vuln, groups);
+        const fixedVersion = osvFixedVersion(vuln, name, installed);
+        findings.push({
+          schemaVersion: 1,
+          product,
+          productVersion: version,
+          ruleId: `osv-scanner/${id}`,
+          severity: cvssToSeverity(score),
+          severityIsDerived: true,
+          blocking: blocked,
+          message:
+            optionalString(vuln.summary, product, `${where}.summary`) ??
+            `${id} affects ${name}@${installed}`,
+          subject: { kind: 'package', name, manifest },
+          // The advisory, the package and version it applies to, and the
+          // manifest it was found through: the same four facts on every run
+          // over the same lockfile, so the value is stable.
+          fingerprint: { value: `${id}|${name}|${installed}|${manifest}`, scope: product, stability: 'stable' },
+          details: {
+            version: installed,
+            ...(ecosystem === undefined ? {} : { ecosystem }),
+            aliases: Array.isArray(vuln.aliases) ? vuln.aliases : [],
+            ...(score === null ? {} : { cvss: score }),
+            ...(fixedVersion === undefined ? {} : { fixedVersion }),
+            // Carried, never mapped: whether a dev-only dependency carries
+            // the advisory is for the reader, and changes no verdict.
+            ...(dependencyGroups === undefined ? {} : { dependencyGroups }),
+          },
+        });
+      }
+    }
+  }
+  const filtered = osvSuppressions(stderr);
+  // null when osv-scanner printed no count: it prints none at zero, and a
+  // lowered verbosity hides the line, and the two cannot be told apart here.
+  const suppressions = { 'osv-scanner.toml': filtered?.count ?? null };
+  return {
+    findings,
+    run: {
+      // Any known vulnerability fails the gate; a threshold, when an adopter
+      // wants one, lives in osv-scanner.toml.
+      failOn: 'any',
+      // osv-scanner's own count of what osv-scanner.toml filtered, from its
+      // stderr (osvSuppressions): one per advisory per lockfile. 0 when it
+      // printed no count, which was the only value this ever had before.
+      suppressed: filtered?.count ?? 0,
+      ignored: 0,
+      diagnostics: [],
+      details: {
+        lockfiles: describeLockfiles(lockfiles),
+        // Distinct from the old "sources" name on purpose: this counts only
+        // the sources osv-scanner reported findings for, never how many were
+        // scanned. Counted as the distinct lockfiles the FINDINGS name rather
+        // than results.length: osv-scanner 2.4.0 prints one result per
+        // lockfile handed with --lockfile (measured,
+        // tests/fixtures/osv-scanner-2.4.0-two-lockfiles.json), but a result
+        // carrying only a non-advisory verdict (a licence, a deprecation) has
+        // no finding, and counting it said a lockfile had findings that the
+        // report then showed none for.
+        'sources-with-findings': new Set(
+          findings.map((finding) => (finding.subject.kind === 'package' ? finding.subject.manifest : ''))
+        ).size,
+        ...(filtered === null || filtered.ids.length === 0
+          ? {}
+          : {
+              'suppressed-by-osv-scanner.toml':
+                `${filtered.ids.map((entry) => `${entry.id} (${entry.reason})`).join(', ')}; ` +
+                'counted by osv-scanner once per advisory per lockfile; expiry not reported by osv-scanner',
+            }),
+        suppressions,
+      },
+    },
+    diagnostics: [],
+    otherVerdicts,
+  };
+}
+
+/**
+ * The package-level keys of an osv-scanner result this normalizer knows:
+ * the package itself, its advisories, their groups, and the licences it was
+ * found to carry, and `dependency_groups`, the dev marker osvDependencyGroups
+ * reads (2.4.0 writes ["dev"]; a marker, not a verdict). `license_violations`
+ * is deliberately NOT here: it is a verdict (osv-scanner exits 1 for it,
+ * measured on 2.4.0 with --licenses).
+ */
+const OSV_KNOWN_PACKAGE_KEYS: ReadonlySet<string> = new Set([
+  'package',
+  'vulnerabilities',
+  'groups',
+  'licenses',
+  'dependency_groups',
+]);
+
+function isEmptyValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false || value === '') {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  return isRecord(value) && Object.keys(value).length === 0;
+}
+
+/**
+ * Every verdict on one package that is not an advisory, one line each.
+ *
+ * Two shapes, both measured on osv-scanner 2.4.0. `license_violations` beside
+ * `vulnerabilities` (--licenses), and `package.deprecated: true` INSIDE the
+ * package object (--experimental-flag-deprecated-packages; a deprecated
+ * package with no advisory exits 1 too). Beyond those, any other non-empty
+ * PACKAGE-level key this normalizer does not map counts the same, so a
+ * verdict field a later osv-scanner adds fails closed rather than open.
+ * Top-level keys (license_summary, experimental_config) and result-level ones
+ * (source) are summaries and settings, not verdicts on a package, and are
+ * not read.
+ *
+ * KNOWN GAP: inside the package object only `deprecated` is read. A future
+ * verdict field osv-scanner writes INSIDE `package` (a `yanked` flag, say)
+ * is not seen by the catch-all, which looks at package-level keys only.
+ */
+function osvOtherVerdicts(
+  entry: Record<string, unknown>,
+  pkg: Record<string, unknown>,
+  label: string
+): string[] {
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(entry)) {
+    if (!OSV_KNOWN_PACKAGE_KEYS.has(key) && !isEmptyValue(value)) {
+      out.push(`${key} (${label})`);
+    }
+  }
+  if (!isEmptyValue(pkg.deprecated)) {
+    out.push(`deprecated (${label})`);
+  }
+  return out;
+}
+
 // -- the umbrella's own findings ------------------------------------------
 //
 // Every way a gate can fail to produce a usable result gets a finding here.
-// Not for symmetry: a gate that could not run is invisible in the SARIF log
-// otherwise, because a gate that never ran gets no SARIF run of its own, so
-// without one of these the published report would carry no trace of the
-// most important thing that happened.
+// Not for symmetry: a gate that never ran is invisible in the SARIF log
+// otherwise, because it gets no SARIF run of its own, and a gate that ran
+// and failed has only tool status on its run, which a code scanning UI does
+// not show as an alert. Without one of these the published report would
+// carry no alert for the most important thing that happened.
 
 export type GateProblemRule =
   | 'conductor/gate-missing'
@@ -738,6 +1602,18 @@ function gateProblem(
 }
 
 /**
+ * What to install for a product, spelled so it cannot be mistaken for
+ * another package. The three npm gates are published under the
+ * @vaultcompass scope only: the unscoped dep-guard and intent-guard names are
+ * unclaimed on npm, so a reader (or an agent) told to install the bare name
+ * could install a squatted package. The external tools are not npm packages
+ * of this family and keep their own names.
+ */
+export function installName(product: Product): string {
+  return profileFor(product).managed ? `@vaultcompass/${product}` : product;
+}
+
+/**
  * The finding raised when an ENABLED gate's binary cannot be found.
  *
  * A gate that is switched on and silently does not run is the failure this
@@ -766,7 +1642,7 @@ export function normalizeMissingGate(
     role,
     product,
     `The "${role}" gate is enabled but no ${product} binary was found. ` +
-      `Looked for: ${candidates.join(', ')}. Install it, point the gate at a build with an ` +
+      `Looked for: ${candidates.join(', ')}. Install ${installName(product)}, point the gate at a build with an ` +
       `absolute "command:", or set enabled: false to switch the gate off on purpose.${remedy}`,
     { candidates }
   );
@@ -866,8 +1742,9 @@ export function summariseStderr(stderr: string | null | undefined): string | nul
  * The finding raised when a gate could not be run or did not complete.
  *
  * `stderr` is what the child printed, and it is carried here because this
- * finding is the ONLY place a published log can say why. A gate that could
- * not run gets no SARIF run of its own, so without this the log held
+ * finding is the ONLY place a published log can say why. A gate that never
+ * ran gets no SARIF run of its own, and the run of one that ran and failed
+ * carries only the umbrella's reason, so without this the log held
  * "the gate exited 2, which it uses for could not run" and nothing else,
  * while the text report beside it printed the gate's own line naming the
  * file and the reason. Found by running the umbrella against a repository
@@ -886,7 +1763,9 @@ export function normalizeFailedGate(
   role: GateRole,
   product: Product,
   detail: string,
-  stderr?: string | null
+  stderr?: string | null,
+  /** Structured facts beside the detail, such as a timed-out gate's limit and elapsed time. */
+  extra: Record<string, unknown> = {}
 ): Finding {
   const said = summariseStderr(stderr);
   return gateProblem(
@@ -895,6 +1774,6 @@ export function normalizeFailedGate(
     product,
     `The "${role}" gate did not complete: ${detail} Nothing was verified by this gate.` +
       (said === null ? '' : ` The gate wrote to stderr: ${said}`),
-    { detail, stderr: said }
+    { detail, stderr: said, ...extra }
   );
 }

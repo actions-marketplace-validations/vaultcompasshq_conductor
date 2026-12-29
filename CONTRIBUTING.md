@@ -2,6 +2,11 @@
 
 ## Getting set up
 
+Node 22 or later: `package.json` declares `"node": ">=22"` in `engines`,
+this repository's CI runs on Node 22.x, and its release job pins 22.23.4.
+pnpm is pinned by the `packageManager` field (pnpm 9.15.9); use pnpm, not
+npm, for every command here.
+
     pnpm install
     pnpm build
     pnpm test
@@ -20,6 +25,41 @@ if you are changing anything that touches the gates, get it running.
 
 ## Tests
 
+`pnpm test` runs in two passes (`scripts/run-tests.mjs`): every suite in
+parallel except the few that assert a real wall-clock deadline against a stub
+gate, then those one at a time. A suite whose assertion depends on a limit of
+a few seconds on a real clock goes in `SERIAL_SUITES` there, rather than
+getting a wider limit; `scripts/tests/run-tests.test.mjs` checks that the
+first pass leaves out exactly that list. Arguments (`pnpm test
+tests/some.test.ts`) skip the split and run one jest pass as given.
+
+**A global `core.hooksPath` breaks the tests that make commits.** Many
+suites create scratch repositories and commit in them. git reads your
+global configuration there too, so if it sets `core.hooksPath` (a
+machine-wide guardrail hook, for example), that hook runs on every test
+commit and can refuse it, and the suites fail for a reason that has
+nothing to do with the change. Run the tests with the global configuration
+turned off:
+
+    GIT_CONFIG_GLOBAL=/dev/null pnpm test
+
+Checked with a stand-in global configuration (a file named by
+`GIT_CONFIG_GLOBAL`) whose `core.hooksPath` hook refuses every commit:
+`tests/nothing-scanned.test.ts`, run alone with one worker on macOS, failed
+33 of its 35 tests under it on each of two runs, and passed all 35 with
+`GIT_CONFIG_GLOBAL=/dev/null`. How many fail depends on the hook and on
+which suites you run; the fact is that a refusing global hook fails the
+commit-making tests. This
+changes only what the test run reads; your own global configuration is
+left as it is. Do not reach for `--no-verify` on your own commits instead:
+a hook failure is a finding.
+
+One hook test, Darwin's admission of a directory group-writable by wheel or
+admin, is skipped by name where the account is in neither group. CI's
+`hook-darwin-group` job runs `tests/init.test.ts` on macOS with
+`CONDUCTOR_REQUIRE_DARWIN_GROUP_CASE=1`, which makes that case fail instead,
+also on a platform that is not macOS.
+
 Fixtures under `tests/fixtures` are the literal stdout of a real gate
 binary, captured once and committed unchanged, with the gate version in the
 file name. Do not hand-write one. A hand-written fixture only proves the
@@ -35,7 +75,8 @@ tool it did.
 ## Public repository hygiene
 
 `pnpm lint` runs `scripts/check-public-hygiene.mjs` over every tracked
-file. It fails on four things:
+file, then `scripts/check-invariant-citations.mjs`. The hygiene guard fails
+on four things:
 
 - a token whose SHA-256 matches an entry in the blocklist. The blocklist
   holds hashes only. The plaintext it stands for is never written down in
@@ -60,10 +101,57 @@ in the same change: a blocklist that differs per repository protects the
 intersection and advertises the difference, which is the same as not
 protecting it at all.
 
-Two files are allowlisted from the content checks, this one and the guard
-script itself, because both have to discuss the rules they enforce. An
-allowlist exempts a file's contents, never its name: a file path is visible
-on a public tree whether or not its contents are scanned.
+Two files are allowlisted from the path checks (an internal workspace path, a
+machine-specific absolute path), this one and the guard script itself, because
+both have to show example paths. The allowlist never covers the blocked-token
+scan or the dash rule: those run on every tracked file, this one included, and
+a file's name is scanned too, since a file path is visible on a public tree
+whether or not its contents are scanned.
+
+The citation check then reads `docs/INVARIANTS.md` and checks that every
+cited symbol and every cited test title exists in the cited file. Code is
+cited by name, never by line: `src/run.ts#runAll` for a top-level function,
+const, let, class, type, interface, enum or namespace in a file under
+`src/`, `tests/` or `scripts/`, `src/policy.ts#PolicyError.constructor` for
+a member of a top-level class, and `action.yml#runs.steps.gates` or
+`action.yml#inputs.trust-base` for `action.yml`, a dotted key path in which
+a list entry is named by its `id`. A symbol that is not declared fails,
+naming the file, the symbol and the nearest declared names, so a rename
+fails the check and a moved line does not matter. Where a claim is about a
+line inside a function, cite the function.
+
+A line citation into one of those files (`file:52`, `file:10-12`) fails
+outright, because a line that exists is not evidence that it is the code
+the sentence is about (`LINE_CITATIONS_REFUSED` in the script). So do the
+common prose forms: `src/run.ts line 10`, `src/run.ts (line 10)`,
+`src/run.ts at lines 10-12`, `src/run.ts:L10`, `src/run.ts#runAll:10`,
+`src/run.ts#runAll, line 10`, and `line 10 of src/run.ts`. Other wordings
+(`near line 10`, `L10` after a space, a spelled-out number) are not caught,
+so do not write a line number beside a path at all; cite the symbol. Paths
+outside those roots, such as `package.json`
+or another Markdown file, are not checked; name the key or section in
+words instead. The script still range-checks a line citation, and still
+checks that a title after one (`file:52 ("title")`) is the test the line
+sits in, but only when the flag is turned off; with it on, both forms
+fail.
+
+A title cited with no line must exist exactly:
+written before the file (`"a", "b" and "c" in tests/...`, `"title", also
+in tests/...`, or `"title" in the same file`, meaning the test file named
+last before it) it must be a runnable `it` or `test`; written after the
+file (`tests/... ("title")`, `tests/...'s "title"`, `tests/... (describe
+block "title")`, or a list of them joined by commas or `and`) it may also
+be a runnable `describe` title. A skipped test (`it.skip`, or a test inside
+`describe.skip`) does not count.
+
+A form this check cannot read fails rather than passing: a single-quoted
+or backtick title, a quoted title with no `in`, a quoted title after
+`file:line` that is not in parentheses, a line number in parentheses after
+a quoted title, `in the same file` with no test file named before it, or a
+path prefixed with `./`. A passing check means the cited symbols and titles
+exist; it does not show that the cited code or test is what the claim beside
+it is about. That is a reading of the code, done when the citation is
+written or changed.
 
 ## Commit messages
 
@@ -113,7 +201,33 @@ check every hit, in the same pull request:
   default is the version that judges an adopter's pull requests. A release
   that bumps `package.json` and leaves this behind publishes a version
   nothing runs.
-- `README.md`, the CI example's four `*-version` lines.
+- `README.md`, the `conductor-version` default in the "Inputs and outputs
+  at a glance" table, and the gate defaults in that table when they move.
+  The CI recipes carry no `*-version` lines any more: they leave those
+  inputs unset on purpose, so the defaults travel with the tag.
+- `action.yml`, the `TAG_CONDUCTOR_MAJOR`, `TAG_CONDUCTOR_MINOR` and
+  `TAG_CONDUCTOR_PATCH` constants in the pull-request version-pin step. The
+  backward-pin rule measures a `conductor-version` input against these, not
+  against the `conductor-version` default above; leave them behind and that
+  rule keeps accepting pins to a version this tag no longer ships.
+- `README.md`, every `uses: vaultcompasshq/conductor@vX` example line. These
+  name the tag itself, which is a separate thing from the four `*-version`
+  lines above that default an input: a reader copies the tag pin as-is, so a
+  stale one hands them a release this one supersedes.
+- `docs/adopter-runbook.md`, the workflow's `uses: vaultcompasshq/conductor@`
+  line, for the same reason as the README's: a reader copies it as-is.
+- `README.md`, the sample text-report output (the `conductor <version>`
+  first line shown under the full-report example). It is real output the
+  tag actually prints, not narration, and drifts from it the same way a
+  stale code pin would.
+- `SECURITY.md`, the supported-versions table, on a minor or major bump: it
+  names the latest minor, and the 2026-10-27 audit found it still naming
+  0.4.x ten minors later.
+- `tests/action.test.ts`, the assertions pinning the real `conductor-version`
+  default and package version: the install manifest, the action input
+  default, and the install argv. Left at the old version, these fail on
+  their own the day the bump is real, which is the point, but the failure
+  reads as a broken test rather than a missed pin until this is on the list.
 
 The three GATE version defaults in `action.yml`, `dep-guard-version`,
 `vault-guard-version` and `intent-guard-version`, are on their own clock:
@@ -123,7 +237,35 @@ own decision, and it belongs beside the `TRUST_BASE_MIN_VERSION` table in
 `src/gate-runner.ts`, which is the other place this repository names a gate
 version. Check that the two agree: the Action must not install a build
 below the floor that table sets, or every adopter's pull request reports
-that gate as could-not-run.
+that gate as could-not-run. A gate default has the same shadow the
+`conductor-version` default has: its `TAG_DEP_GUARD_*`,
+`TAG_VAULT_GUARD_*` or `TAG_INTENT_GUARD_*` constants in the same
+version-pin step, which the backward-pin rule measures that input against.
+Move them with the default (a test asserts each pair agrees), and re-derive
+the published-versions-below counts stated in the step's comments, in
+`tests/action.test.ts` and in `docs/INVARIANTS.md` from `npm view <package>
+versions`, since a moved floor puts one more published version below it.
+Such a bump ships as an action-only tag: the `package.json` version stays put, and the
+CHANGELOG section for the tag has to say what the newer gate changes for an
+adopter who took the default, including anything it stops blocking.
+
+Checklist for every gate default move, in the same pull request:
+
+- the gate's devDependency in `package.json`, where this repository has one,
+  and `pnpm-lock.yaml`;
+- the summary's note lists in `scripts/lib/summary.mjs`, which
+  `scripts/tests/summary-codes.test.mjs` holds to the installed gate
+  versions.
+
+And for every release: add a `FAIL_ON_DEFAULTS` entry for it in the adoption
+bar of the separate assessment tool.
+
+A change that adds an Action input the CLI must understand to act on, the
+`advisory` input and `--advisory` flag being the example on record, is always
+a package release, never an action-only one: an action-only tag ships the
+package version already published, so a tag that moved ahead offering an
+input the installed umbrella does not parse would hand it an unknown flag,
+which exits 2 rather than doing what the input promised.
 
 ### Every release after that
 

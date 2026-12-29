@@ -8,12 +8,15 @@ import type { GateOutcome } from '../src/gate-runner.js';
 import {
   normalizeDepGuard,
   normalizeFailedGate,
+  normalizeGitleaks,
   normalizeIntentGuard,
   normalizeMissingGate,
+  normalizeOsvScanner,
   normalizeVaultGuard,
 } from '../src/normalize.js';
-import { fingerprintKey, placeArtifact, renderSarif } from '../src/output-sarif.js';
-import type { RunResult } from '../src/run.js';
+import { fingerprintKey, gateCheckRan, placeArtifact, renderSarif } from '../src/output-sarif.js';
+import { renderText } from '../src/output-text.js';
+import type { RunPreview, RunResult } from '../src/run.js';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -45,7 +48,8 @@ function result(
   gates: GateOutcome[],
   deferred: RunResult['deferred'] = [],
   skipped: RunResult['skipped'] = [],
-  excluded: RunResult['excluded'] = []
+  excluded: RunResult['excluded'] = [],
+  treeUnchanged: RunResult['treeUnchanged'] = []
 ): RunResult {
   const findings = gates.flatMap((gate) => gate.findings);
   return {
@@ -55,6 +59,7 @@ function result(
     deferred,
     skipped,
     excluded,
+    treeUnchanged,
     findings,
     trustBase: null,
     proposals: [],
@@ -66,6 +71,10 @@ function result(
 const depGuard = normalizeDepGuard(fixture('dep-guard-0.2.0-blocking.json'), '0.2.0');
 const vaultGuard = normalizeVaultGuard(fixture('vault-guard-1.4.2-blocking.json'), '1.4.2');
 const intentGuard = normalizeIntentGuard(fixture('intent-guard-1.2.0-drift.json'), '1.2.0');
+const intentGuardAdvisoryCapped = normalizeIntentGuard(
+  fixture('intent-guard-1.7.0-check-advisory-capped.json'),
+  '1.7.0'
+);
 
 const THREE_GATES = result([
   outcome({ role: 'dependencies', product: 'dep-guard', findings: depGuard.findings }),
@@ -82,6 +91,39 @@ const THREE_GATES = result([
     findings: intentGuard.findings,
   }),
 ]);
+
+const gitleaks = normalizeGitleaks(fixture('gitleaks-8.30.1-history-blocking.json'), '8.30.1', true);
+const osvScanner = normalizeOsvScanner(
+  fixture('osv-scanner-2.6.0-blocking.json'),
+  '2.6.0',
+  true,
+  ['/tmp/conductor-osv-fixture'],
+  ['package-lock.json']
+);
+
+/** The three family gates plus the two external ones, over captured output. */
+function fiveGateResult(): RunResult {
+  return result([
+    ...THREE_GATES.gates,
+    outcome({
+      role: 'secrets-history',
+      product: 'gitleaks',
+      productVersion: '8.30.1',
+      stage: 'ci',
+      exitCode: 3,
+      findings: gitleaks.findings,
+      run: gitleaks.run,
+    }),
+    outcome({
+      role: 'vulnerabilities',
+      product: 'osv-scanner',
+      productVersion: '2.6.0',
+      stage: 'ci',
+      findings: osvScanner.findings,
+      run: osvScanner.run,
+    }),
+  ]);
+}
 
 function sarif(runResult: RunResult): Record<string, never> & {
   runs: Array<Record<string, unknown>>;
@@ -175,6 +217,36 @@ describe('coverage statements are notifications rather than results', () => {
     expect(
       notificationsOf(log).map((entry) => (entry.descriptor as Record<string, unknown>).id)
     ).not.toContain('conductor/gate-excluded');
+  });
+
+  it('records a gate skipped because the head tree is unchanged, as a note beside the others (issue #69)', () => {
+    // Same discriminator again: the head tree matching the base's is a
+    // statement about this run's shape, not about anybody's code, so it is a
+    // notification and never a result.
+    const TREE_UNCHANGED = result(
+      [outcome({ role: 'secrets-history', product: 'gitleaks', exitCode: 0, findings: [] })],
+      [],
+      [],
+      [],
+      [{ role: 'dependencies', product: 'dep-guard' }]
+    );
+
+    expect(umbrellaResultIds(sarif(TREE_UNCHANGED))).not.toContain('conductor/tree-unchanged');
+    const entry = notificationsOf(sarif(TREE_UNCHANGED)).find(
+      (candidate) => (candidate.descriptor as Record<string, unknown>).id === 'conductor/tree-unchanged'
+    ) as Record<string, unknown>;
+
+    expect(entry).toBeDefined();
+    expect(entry.level).toBe('note');
+    expect((entry.message as Record<string, unknown>).text).toMatch(/dependencies/);
+    expect((entry.message as Record<string, unknown>).text).toMatch(/identical to the/);
+  });
+
+  it('says nothing about tree-unchanged when nothing was skipped that way', () => {
+    const log = sarif(result([outcome({ exitCode: 0, findings: [] })]));
+    expect(
+      notificationsOf(log).map((entry) => (entry.descriptor as Record<string, unknown>).id)
+    ).not.toContain('conductor/tree-unchanged');
   });
 
   it('moves gate-not-enforced out of results', () => {
@@ -422,6 +494,121 @@ describe('coverage statements are notifications rather than results', () => {
 });
 
 /**
+ * intent-guard 1.7.0's own advance-notice warnings, relayed as notifications.
+ *
+ * A frozen contract's protected_paths or allowed_paths carrying a shape no
+ * git path can ever match is a statement about the contract's own
+ * configuration, not about this commit's correctness today, so it belongs
+ * beside the no-contract and skipped notes above: a notification, never a
+ * result, at note level, with no effect on the exit code.
+ */
+describe("intent-guard's own 1.7.0 advance-notice warnings", () => {
+  const intentWarnings = normalizeIntentGuard(
+    fixture('intent-guard-1.7.0-check-warnings.json'),
+    '1.7.0'
+  );
+  const WARNED = result([
+    outcome({
+      role: 'intent',
+      product: 'intent-guard',
+      productVersion: '1.7.0',
+      exitCode: 0,
+      findings: intentWarnings.findings,
+      run: intentWarnings.run,
+    }),
+  ]);
+
+  it('moves each warning out of results, keeping the gate own namespace', () => {
+    expect(umbrellaResultIds(sarif(WARNED))).not.toContain('intent-guard/warning');
+    const ids = notificationsOf(sarif(WARNED)).map(
+      (entry) => (entry.descriptor as Record<string, unknown>).id
+    );
+    expect(ids.filter((id) => id === 'intent-guard/warning')).toHaveLength(2);
+  });
+
+  it('sends each warning at note level, with the message text unchanged', () => {
+    const entries = notificationsOf(sarif(WARNED)).filter(
+      (candidate) => (candidate.descriptor as Record<string, unknown>).id === 'intent-guard/warning'
+    );
+    for (const entry of entries) {
+      expect(entry.level).toBe('note');
+    }
+    const texts = entries.map((entry) => (entry.message as Record<string, unknown>).text);
+    expect(texts).toContain(
+      "Budget protected_paths entry '/etc/widget.conf' is invalid: must not start with '/' " +
+        '(paths are matched git-relative; a leading slash can never match). This will block ' +
+        'check and report starting in 2.0.0; edit the contract and run intent-guard freeze ' +
+        'again before then.'
+    );
+  });
+
+  it('says nothing when the intent gate sent no warnings', () => {
+    const ids = notificationsOf(sarif(THREE_GATES)).map(
+      (entry) => (entry.descriptor as Record<string, unknown>).id
+    );
+    expect(ids).not.toContain('intent-guard/warning');
+  });
+
+  it('filters run.diagnostics by code, leaving a non-warning diagnostic on the same gate out', () => {
+    // intentWarningNotifications filters gate.run.diagnostics down to the
+    // intent-guard/warning code specifically (src/output-sarif.ts:712);
+    // untested until now, so a mutation that dropped or widened that filter
+    // would have passed every other test above, since none of them puts a
+    // second, differently-coded diagnostic on the same gate.
+    const mixed = result([
+      outcome({
+        role: 'intent',
+        product: 'intent-guard',
+        productVersion: '1.7.0',
+        exitCode: 0,
+        findings: [],
+        run: {
+          failOn: null,
+          suppressed: 0,
+          ignored: 0,
+          diagnostics: [
+            {
+              code: 'intent-guard/warning',
+              message: 'Budget protected_paths entry is invalid and will block in 2.0.0.',
+            },
+            {
+              code: 'online-deadline-exceeded',
+              message: 'an unrelated run diagnostic sharing the same gate',
+            },
+          ],
+          details: {},
+        },
+      }),
+    ]);
+
+    const ids = notificationsOf(sarif(mixed)).map(
+      (entry) => (entry.descriptor as Record<string, unknown>).id
+    );
+    expect(ids.filter((id) => id === 'intent-guard/warning')).toHaveLength(1);
+    expect(ids).not.toContain('online-deadline-exceeded');
+  });
+
+  it('keeps a warning out of every run own results, not only the umbrella own', () => {
+    // umbrellaResultIds above already checks the umbrella's run; this checks
+    // the WHOLE log, intent-guard's own driver run included, because a
+    // mutation that pushed the diagnostic into a gate's `findings` as well
+    // as its `run.diagnostics` would still pass every assertion above.
+    const log = sarif(WARNED);
+    const allResults = log.runs.flatMap(
+      (run) => (run.results as Array<Record<string, unknown>> | undefined) ?? []
+    );
+    expect(allResults.some((entry) => entry.ruleId === 'intent-guard/warning')).toBe(false);
+    expect(
+      allResults.some((entry) =>
+        String((entry.message as Record<string, unknown> | undefined)?.text ?? '').includes(
+          'This will block check and report starting in 2.0.0'
+        )
+      )
+    ).toBe(false);
+  });
+});
+
+/**
  * executionSuccessful is a claim, so it has to be made in both directions.
  *
  * It was being written only when there were notifications to hang it on, so
@@ -492,17 +679,16 @@ describe('the umbrella invocation', () => {
     expect(umbrellaInvocation(log)?.executionSuccessful).toBe(true);
   });
 
-  it('gives a gate run no invocation of its own', () => {
-    // The claim belongs to the umbrella. A gate's run describes what that
-    // gate found, and conductor has no standing to write an invocation
-    // object under another tool's driver name.
+  it('gives a gate that never ran no run, and a gate that ran an invocation of its own', () => {
+    // A missing binary is a gate that never ran: no run carries its name.
     const gateRun = sarif(BROKEN_GATE).runs.find(
       (run) => (run.tool as Record<string, Record<string, unknown>>).driver.name !== 'conductor'
     );
     expect(gateRun).toBeUndefined();
 
+    // A gate that ran says so on its own run (issue 104).
     const ranFine = sarif(result([outcome({ findings: depGuard.findings })]));
-    expect(ranFine.runs[0]).not.toHaveProperty('invocations');
+    expect(ranFine.runs[0].invocations).toEqual([{ executionSuccessful: true }]);
   });
 });
 
@@ -533,11 +719,13 @@ describe('a clean run, whose text report is now one summary line', () => {
           {
             tool: { driver: { name: 'dep-guard', version: '0.2.0', rules: [] } },
             results: [],
+            invocations: [{ executionSuccessful: true }],
             properties: { enforced: true, stage: 'commit' },
           },
           {
             tool: { driver: { name: 'vault-guard', version: '1.4.2', rules: [] } },
             results: [],
+            invocations: [{ executionSuccessful: true }],
             properties: { enforced: true, stage: 'commit' },
           },
         ],
@@ -564,6 +752,68 @@ describe('one SARIF log, one run per gate', () => {
       (run) => ((run.tool as Record<string, Record<string, unknown>>).driver.name as string)
     );
     expect(drivers).toEqual(['dep-guard', 'vault-guard', 'intent-guard']);
+    const five = sarif(fiveGateResult()).runs.map(
+      (run) => ((run.tool as Record<string, Record<string, unknown>>).driver.name as string)
+    );
+    expect(five).toEqual(['dep-guard', 'vault-guard', 'intent-guard', 'gitleaks', 'osv-scanner']);
+  });
+
+  it('places a gitleaks finding at its file and line and an osv-scanner finding on its manifest', () => {
+    const log = JSON.parse(renderSarif(fiveGateResult(), '0.5.0'));
+    type Run = { tool: { driver: { name: string; rules: Array<{ id: string; name: string }> } }; results: any[] };
+    const gl = log.runs.find((r: Run) => r.tool.driver.name === 'gitleaks');
+    expect(gl.results[0].locations[0].physicalLocation.region.startLine).toBeGreaterThan(0);
+    expect(gl.results[0].locations[0].physicalLocation.artifactLocation.uri).toBe('config.json');
+    const osv = log.runs.find((r: Run) => r.tool.driver.name === 'osv-scanner');
+    expect(osv.results[0].locations[0].physicalLocation.artifactLocation.uri).toMatch(/lock/);
+    // The same rule shape as every other gate: the id keeps the product
+    // namespace the finding carries, and the name is the tool's own id.
+    expect(osv.tool.driver.rules[0].id).toMatch(/^osv-scanner\/GHSA-/);
+    expect(osv.tool.driver.rules[0].name).not.toContain('osv-scanner/');
+    expect(JSON.stringify(log)).not.toContain('dp.pt.q7ZkR2');
+  });
+
+  it('writes a schema-valid region for the EndColumn 0 gitleaks reports on a private key (audit 2026-10-18 B1)', () => {
+    // No SARIF schema is vendored here, so the 2.1.0 constraints on a
+    // region are asserted directly: startColumn and endColumn have a
+    // minimum of 1, and on one line the end is not before the start.
+    const privateKey = normalizeGitleaks(
+      fixture('gitleaks-8.30.1-private-key-endcolumn-zero.json'),
+      '8.30.1',
+      true
+    );
+    const log = JSON.parse(
+      renderSarif(
+        result([
+          outcome({
+            role: 'secrets-history',
+            product: 'gitleaks',
+            productVersion: '8.30.1',
+            stage: 'ci',
+            exitCode: 3,
+            findings: privateKey.findings,
+            run: privateKey.run,
+          }),
+        ]),
+        '0.11.1'
+      )
+    );
+    type Run = { tool: { driver: { name: string } }; results: any[] };
+    const gl = log.runs.find((r: Run) => r.tool.driver.name === 'gitleaks');
+    const region = gl.results[0].locations[0].physicalLocation.region;
+    expect(region).toEqual({ startLine: 1, startColumn: 1 });
+    for (const run of log.runs as Run[]) {
+      for (const entry of run.results ?? []) {
+        for (const location of entry.locations ?? []) {
+          const r = location.physicalLocation?.region;
+          if (r === undefined) continue;
+          expect(r.startColumn).toBeGreaterThanOrEqual(1);
+          if (r.endColumn !== undefined) {
+            expect(r.endColumn).toBeGreaterThanOrEqual(Math.max(1, r.startColumn));
+          }
+        }
+      }
+    }
   });
 
   it('takes each run tool name and version from that gate, not from the umbrella', () => {
@@ -688,6 +938,42 @@ describe('result mapping', () => {
     );
     const entry = (log2.runs[0].results as Array<Record<string, unknown>>)[0];
     expect(entry).not.toHaveProperty('partialFingerprints');
+  });
+});
+
+describe('an advisory-capped constraint finding in SARIF (issue #34)', () => {
+  // intent-guard 1.6.0 caps a prose-sourced constraint finding at advisory:
+  // it never raises the gate's own exit code, but this run still blocks
+  // (drift.action soft_block, 71/100) because of an unrelated scope_creep
+  // finding. Before the fix both findings inherited driftBlocks and the
+  // capped one rendered as a blocking high-severity error, which is exactly
+  // the false-positive noise the cap exists to remove.
+  const log = sarif(
+    result([
+      outcome({
+        role: 'intent',
+        product: 'intent-guard',
+        productVersion: '1.7.0',
+        findings: intentGuardAdvisoryCapped.findings,
+      }),
+    ])
+  );
+  const results = log.runs[0].results as Array<Record<string, unknown>>;
+  const capped = results.find((entry) => entry.ruleId === 'intent-guard/drift.constraint_violation');
+  const uncapped = results.find((entry) => entry.ruleId === 'intent-guard/drift.scope_creep');
+
+  it('renders the capped finding as non-blocking, unlike the run it belongs to', () => {
+    expect((capped?.properties as Record<string, unknown>).blocking).toBe(false);
+  });
+
+  it('renders it at note level rather than the run action-derived error level', () => {
+    expect(capped?.level).toBe('note');
+    expect((capped?.properties as Record<string, unknown>).severity).toBe('low');
+  });
+
+  it('still renders the uncapped scope_creep finding as blocking, at error level', () => {
+    expect((uncapped?.properties as Record<string, unknown>).blocking).toBe(true);
+    expect(uncapped?.level).toBe('error');
   });
 });
 
@@ -1075,6 +1361,63 @@ describe('the umbrella own findings', () => {
       result([outcome({ stage: 'push', findings: depGuard.findings })])
     );
     expect(log.runs[0].properties).toEqual({ enforced: true, stage: 'push' });
+  });
+
+  it('carries the vulnerabilities lockfile fact into the osv-scanner run properties (issue #72)', () => {
+    const log = sarif(fiveGateResult());
+    const osv = log.runs.find((r) => (r.tool as Record<string, Record<string, unknown>>).driver.name === 'osv-scanner');
+    const details = (osv?.properties as Record<string, Record<string, unknown>>).details;
+    expect(details.lockfiles).toBe('1 (package-lock.json)');
+    expect(details['sources-with-findings']).toBe(1);
+  });
+
+  it('carries dep-guard\'s online reporting into that gate own run properties (issue #72)', () => {
+    const raw = JSON.parse(JSON.stringify(fixture('dep-guard-0.2.0-clean.json'))) as {
+      run: Record<string, unknown>;
+    };
+    raw.run.online = { enabled: true, lookupsAttempted: 5, lookupsSkippedByDeadline: 2 };
+    const online = normalizeDepGuard(raw, '0.2.0', false);
+    const log = sarif(result([outcome({ run: online.run, findings: [] })]));
+    const details = (log.runs[0].properties as Record<string, Record<string, unknown>>).details;
+    expect(details.online).toBe(true);
+    expect(details.lookups).toBe(5);
+    expect(details['skipped-by-deadline']).toBe(2);
+  });
+
+  it('pins the full non-empty run.details bag a real gate publishes into SARIF, not only the two new facts (issue #72 fix round)', () => {
+    // The strict properties assertions elsewhere in this file (e.g. "records
+    // which stage the gate ran at") pass on an empty details bag by
+    // construction; this one uses a real captured vault-guard run, so it
+    // pins that the WHOLE bag -- including ignoredReported, which the text
+    // report deliberately hides from its own facts line -- reaches SARIF
+    // verbatim, not just the vulnerabilities and dependencies facts added
+    // for issue #72.
+    const log = sarif(
+      result([
+        outcome({
+          role: 'secrets',
+          product: 'vault-guard',
+          productVersion: '1.4.2',
+          run: vaultGuard.run,
+          findings: [],
+        }),
+      ])
+    );
+    const vg = log.runs.find((r) => (r.tool as Record<string, Record<string, unknown>>).driver.name === 'vault-guard');
+    expect(vg?.properties).toEqual({
+      enforced: true,
+      stage: 'commit',
+      // placeholderSkips is null here: the captured run is vault-guard
+      // 1.4.2, older than the 1.13.4 that first reports the count.
+      // The suppression counts are null for the same reason (issue 142).
+      details: {
+        filesScanned: 2,
+        patternsActive: 59,
+        placeholderSkips: null,
+        ignoredReported: false,
+        suppressions: { baseline: null, inline: null, ignoredFiles: null },
+      },
+    });
   });
 
   it('also names an unenforced gate in the umbrella run, where a gate with no run still fits', () => {
@@ -1660,11 +2003,11 @@ describe('pull-request mode in the SARIF log', () => {
         outcome({
           role: 'intent',
           product: 'intent-guard',
-          productVersion: '1.3.1',
+          productVersion: '1.8.1',
           exitCode: 0,
           trustBase: {
             ref: 'origin/main',
-            withheld: 'intent-guard 1.3.1 does not understand --trust-base.',
+            withheld: 'the intent gate is running against a contract imported for this run.',
             refused: null,
             proposals: [],
           },
@@ -1679,11 +2022,11 @@ describe('pull-request mode in the SARIF log', () => {
 
     expect(withheld).toBeDefined();
     expect(String((withheld?.message as Record<string, unknown>).text)).toMatch(
-      /read its own control inputs from the tree being judged/
+      /did NOT run in pull-request mode: it was not handed --trust-base origin\/main\. the intent gate/
     );
     const details = (withheld?.properties as Record<string, Record<string, unknown>>).details;
     expect(details.product).toBe('intent-guard');
-    expect(details.productVersion).toBe('1.3.1');
+    expect(details.productVersion).toBe('1.8.1');
     expect(details.ref).toBe('origin/main');
   });
 
@@ -1837,5 +2180,583 @@ describe('the node_modules candidate a pull-request run skipped', () => {
     );
 
     expect(ids).not.toContain('conductor/node-modules-skipped');
+  });
+});
+
+describe('a gate that could not run says nothing about proposals in the SARIF log', () => {
+  it('emits no control-change notification and no statement that none were proposed', () => {
+    const failed = outcome({
+      role: 'secrets',
+      product: 'vault-guard',
+      exitCode: 2,
+      couldNotRun: { reason: 'gate-error', detail: 'the gate exited 2, which it uses for "could not run".' },
+      findings: [normalizeFailedGate('secrets', 'vault-guard', 'the gate exited 2')],
+      trustBase: { ref: 'origin/main', withheld: null, refused: null, proposals: [] },
+    });
+    const run = {
+      ...result([failed]),
+      trustBase: { ref: 'origin/main', policyChanged: false, refusal: null },
+      exitCode: 2,
+    };
+
+    const text = renderSarif(run, '0.8.0');
+
+    expect(text).not.toContain('conductor/control-change-proposed');
+    expect(text).not.toMatch(/none proposed|no control change|0 control change/i);
+  });
+});
+
+describe('policy changes in the SARIF log', () => {
+  it('carries only the rendered per-key policy change lines under policyChanges', () => {
+    const log = sarif({
+      ...result([outcome({ exitCode: 0, findings: [] })]),
+      proposals: [
+        { product: 'conductor', role: null, line: 'policy: gates.dependencies.enabled true -> false' },
+      ],
+      trustBase: {
+        ref: 'origin/main',
+        policyChanged: true,
+        refusal: null,
+        policyChanges: [
+          { role: 'dependencies', key: 'enabled', old: true, new: false },
+          { role: 'dependencies', key: 'options.x', old: undefined, new: 'a\u202eb' },
+        ],
+      },
+    });
+    const umbrella = log.runs.find(
+      (run) => (run.tool as Record<string, Record<string, unknown>>).driver.name === 'conductor'
+    );
+
+    expect((umbrella?.properties as Record<string, unknown>).trustBase).toEqual({
+      ref: 'origin/main',
+      policyChanged: true,
+      refusal: null,
+      policyChanges: [
+        'policy: gates.dependencies.enabled true -> false',
+        'policy: gates.dependencies.options.x (absent) -> "a\\u202eb"',
+      ],
+    });
+  });
+});
+
+describe('the preview under the proposed rules in the SARIF log', () => {
+  const PR_FIELDS: Partial<RunResult> = {
+    trustBase: { ref: 'origin/main', policyChanged: true, refusal: null },
+    proposals: [{ product: 'conductor', role: null, line: 'policy: gates.secrets.enabled false -> true' }],
+  };
+  const BLOCKING_PR_RESULT: RunResult = {
+    ...result([outcome({ findings: depGuard.findings })]),
+    ...PR_FIELDS,
+    exitCode: 1,
+  };
+  const CLEAN_PR_RESULT: RunResult = {
+    ...result([outcome({ exitCode: 0, findings: [] })]),
+    ...PR_FIELDS,
+    exitCode: 0,
+  };
+
+  function previewOf(gate: GateOutcome): RunPreview {
+    return { gates: [gate], findings: gate.findings, skipped: [], deferred: [], overBudget: [], threw: null };
+  }
+  const ONE_BLOCKING_PREVIEW_GATE = previewOf(outcome({ findings: depGuard.findings }));
+  const ONE_COULD_NOT_RUN_PREVIEW_GATE = previewOf(
+    outcome({ exitCode: null, couldNotRun: { reason: 'gate-error', detail: 'it broke' } })
+  );
+  const PREVIEW_ID = 'conductor/preview-under-proposed-rules';
+
+  it('a run with a preview renders SARIF whose runs, results and partialFingerprints deep-equal the same run without it, apart from umbrella notifications', () => {
+    const plain = JSON.parse(renderSarif(BLOCKING_PR_RESULT, '9.9.9'));
+    const shown = JSON.parse(renderSarif({ ...BLOCKING_PR_RESULT, preview: ONE_BLOCKING_PREVIEW_GATE }, '9.9.9'));
+    // The notification and its declaration beside the rules, which is what
+    // makes its descriptor reference resolve.
+    const dropPreview = (log: any) => {
+      for (const run of log.runs) {
+        for (const invocation of run.invocations ?? []) {
+          invocation.toolExecutionNotifications = (invocation.toolExecutionNotifications ?? []).filter(
+            (n: any) => n.descriptor?.id !== PREVIEW_ID
+          );
+        }
+        if (run.tool.driver.notifications !== undefined) {
+          run.tool.driver.notifications = run.tool.driver.notifications.filter(
+            (n: any) => n.id !== PREVIEW_ID
+          );
+        }
+      }
+      return log;
+    };
+    // On copies: dropPreview edits the log in place, and the notes are read from `shown` below.
+    expect(dropPreview(structuredClone(shown))).toEqual(dropPreview(structuredClone(plain)));
+    expect(shown.runs).toHaveLength(plain.runs.length);
+    const notes = shown.runs
+      .at(-1)
+      .invocations[0].toolExecutionNotifications.filter((n: any) => n.descriptor?.id === PREVIEW_ID);
+    expect(notes).toHaveLength(1);
+    expect(notes[0].level).toBe('note');
+    expect(shown.runs.at(-1).tool.driver.notifications.map((n: any) => n.id)).toContain(PREVIEW_ID);
+    expect(notes[0].message.text).toBe(
+      `Preview under the proposed rules, which does not affect the verdict: dependencies (dep-guard) ` +
+        `findings (${depGuard.findings.length}, ${depGuard.findings.filter((f) => f.blocking).length} blocking), ` +
+        `${depGuard.findings.length} finding(s).`
+    );
+  });
+
+  it('a preview could-not-run leaves executionSuccessful and the exit code unchanged', () => {
+    const result = { ...CLEAN_PR_RESULT, preview: ONE_COULD_NOT_RUN_PREVIEW_GATE };
+    const umbrella = JSON.parse(renderSarif(result, '9.9.9')).runs.at(-1);
+    expect(umbrella.invocations[0].executionSuccessful).toBe(true);
+    expect(result.exitCode).toBe(CLEAN_PR_RESULT.exitCode);
+  });
+
+  it('never creates the umbrella run on its own', () => {
+    const lone = { ...result([outcome({ exitCode: 0, findings: [] })]), exitCode: 0 };
+    const plain = JSON.parse(renderSarif(lone, '9.9.9'));
+    const shown = JSON.parse(renderSarif({ ...lone, preview: ONE_COULD_NOT_RUN_PREVIEW_GATE }, '9.9.9'));
+    expect(shown).toEqual(plain);
+  });
+
+  it('a preview that throws while its notes are built leaves the log as it is without a preview', () => {
+    // Pins the guardPreview wrapper in previewNotifications (audit 2026-10-27,
+    // N2): made to rethrow, renderSarif throws here.
+    const throwing = {
+      ...ONE_BLOCKING_PREVIEW_GATE,
+      get gates(): GateOutcome[] {
+        throw new Error('boom');
+      },
+    } as RunPreview;
+    const plain = JSON.parse(renderSarif(BLOCKING_PR_RESULT, '9.9.9'));
+    const shown = JSON.parse(renderSarif({ ...BLOCKING_PR_RESULT, preview: throwing }, '9.9.9'));
+    expect(shown).toEqual(plain);
+  });
+
+  it('escapes head-chosen non-ASCII text in a preview note (audit 2026-10-27, N3)', () => {
+    const hostile = previewOf(
+      outcome({ exitCode: null, couldNotRun: { reason: 'evil‮::error::x' as never, detail: 'd' } })
+    );
+    const shown = JSON.parse(renderSarif({ ...BLOCKING_PR_RESULT, preview: hostile }, '9.9.9'));
+    const note = shown.runs
+      .at(-1)
+      .invocations[0].toolExecutionNotifications.find((n: any) => n.descriptor?.id === PREVIEW_ID);
+    expect(note.message.text).not.toMatch(/[^\x20-\x7e]/);
+    expect(note.message.text).toContain('\\u202e');
+    expect(JSON.stringify(note)).not.toContain('‮');
+  });
+});
+
+describe('coverage statements, continued', () => {
+  it.each([
+    ['a skipReason', { skipReason: 'no contract' }],
+    ['no contract found', { contractFound: false }],
+  ])('says no-contract for no intent gate that could not run, whatever its details hold: %s', (_label, details) => {
+    const notified = (couldNotRun: GateOutcome['couldNotRun']): unknown[] =>
+      notificationsOf(
+        sarif(
+          result([
+            outcome({
+              role: 'intent',
+              product: 'intent-guard',
+              exitCode: couldNotRun === null ? 0 : 2,
+              couldNotRun,
+              run: { failOn: null, suppressed: 0, ignored: 0, diagnostics: [], details },
+            }),
+          ])
+        )
+      ).map((entry) => (entry.descriptor as Record<string, unknown>).id);
+
+    // The control: the same details on a gate that ran are the notification.
+    expect(notified(null)).toContain('intent-guard/no-contract');
+    expect(notified({ reason: 'gate-error', detail: 'it crashed' })).not.toContain('intent-guard/no-contract');
+  });
+
+  it('moves nothing-to-scan out of results, with the gate named and the sentence unchanged', () => {
+    // True on every run until somebody adds a lockfile, so it is a statement
+    // about coverage and not an alert.
+    const message = 'osv-scanner read no lockfile, so nothing was scanned.';
+    const log = sarif(
+      result([
+        outcome({
+          role: 'vulnerabilities',
+          product: 'osv-scanner',
+          exitCode: 0,
+          diagnostics: [{ code: 'conductor/nothing-to-scan', message }],
+        }),
+      ])
+    );
+
+    expect(umbrellaResultIds(log)).not.toContain('conductor/nothing-to-scan');
+    const entry = notificationsOf(log).find(
+      (candidate) => (candidate.descriptor as Record<string, unknown>).id === 'conductor/nothing-to-scan'
+    ) as Record<string, unknown>;
+    expect(entry.level).toBe('note');
+    expect((entry.message as Record<string, unknown>).text).toBe(message);
+    expect((entry.properties as { details: Record<string, unknown> }).details.role).toBe('vulnerabilities');
+  });
+
+  it('keeps every other gate diagnostic a result', () => {
+    const log = sarif(
+      result([
+        outcome({ exitCode: 0, diagnostics: [{ code: 'conductor/lockfiles-empty', message: 'read no packages' }] }),
+      ])
+    );
+    expect(umbrellaResultIds(log)).toContain('conductor/lockfiles-empty');
+  });
+});
+
+/**
+ * Issue 104: every gate run says whether its execution succeeded, a gate
+ * that ran and failed gets its own run saying it did not, and a gate that
+ * never ran still gets none.
+ */
+describe('per-gate execution status (issue 104)', () => {
+  type Run = {
+    tool: { driver: { name: string; notifications?: Array<{ id: string }> } };
+    results: Array<Record<string, any>>;
+    invocations?: Array<Record<string, any>>;
+  };
+  const runs = (runResult: RunResult): Run[] => sarif(runResult).runs as unknown as Run[];
+  const named = (all: Run[], name: string): Run | undefined =>
+    all.find((run) => run.tool.driver.name === name);
+
+  const failedFinding = (ruleId: string): Finding => ({
+    schemaVersion: 1,
+    product: 'conductor',
+    productVersion: null,
+    ruleId,
+    severity: 'high',
+    severityIsDerived: true,
+    blocking: true,
+    message: 'The "dependencies" gate did not complete.',
+    subject: { kind: 'none' },
+    fingerprint: null,
+    details: {},
+  });
+
+  const ranAndFailed = (couldNotRun: GateOutcome['couldNotRun'], exitCode: number | null = 2) =>
+    outcome({
+      exitCode,
+      couldNotRun,
+      findings: [failedFinding('conductor/gate-failed')],
+    });
+
+  it('marks a gate that ran and completed executionSuccessful true, with no notification', () => {
+    const run = named(runs(result([outcome({ exitCode: 0 })])), 'dep-guard');
+    expect(run?.invocations).toEqual([{ executionSuccessful: true }]);
+    expect(run?.tool.driver).not.toHaveProperty('notifications');
+  });
+
+  it('gives a gate that ran and failed its own run, executionSuccessful false, with the reason', () => {
+    const all = runs(
+      result([
+        ranAndFailed({
+          reason: 'gate-error',
+          detail: 'the gate exited 2, which it uses for "could not run".',
+          gateSaid: 'cannot parse package-lock.json',
+        }),
+      ])
+    );
+    const run = named(all, 'dep-guard');
+    expect(run).toBeDefined();
+    expect(run?.results).toEqual([]);
+    expect(run?.invocations).toHaveLength(1);
+    const invocation = run?.invocations?.[0] ?? {};
+    expect(invocation.executionSuccessful).toBe(false);
+    const [notification] = invocation.toolExecutionNotifications;
+    expect(notification.descriptor).toEqual({ id: 'conductor/gate-did-not-complete' });
+    expect(notification.level).toBe('error');
+    expect(notification.message.text).toContain('gate-error');
+    expect(notification.message.text).toContain('cannot parse package-lock.json');
+    expect(notification.properties.details.reason).toBe('gate-error');
+    // The descriptor the notification references is declared on the run.
+    expect(run?.tool.driver.notifications?.map((entry) => entry.id)).toEqual([
+      'conductor/gate-did-not-complete',
+    ]);
+  });
+
+  it('gives an unparseable gate and one stopped mid-scan their own failed runs', () => {
+    const unparseable = outcome({
+      exitCode: 1,
+      couldNotRun: { reason: 'unparseable-output', detail: 'not JSON' },
+      findings: [failedFinding('conductor/gate-output-unparseable')],
+    });
+    expect(named(runs(result([unparseable])), 'dep-guard')?.invocations?.[0].executionSuccessful).toBe(
+      false
+    );
+
+    const stopped = ranAndFailed(
+      {
+        reason: 'timed-out',
+        detail: 'stopped at 60 seconds',
+        timedOut: {
+          step: 'scan',
+          limitSeconds: 60,
+          elapsedSeconds: 60,
+          limitSource: 'default',
+          signal: 'SIGTERM',
+        },
+      },
+      null
+    );
+    const run = named(runs(result([stopped])), 'dep-guard');
+    expect(run?.invocations?.[0].executionSuccessful).toBe(false);
+    expect(run?.invocations?.[0].toolExecutionNotifications[0].properties.details.timedOut.step).toBe(
+      'scan'
+    );
+  });
+
+  it('gives a gate that never ran no run at all', () => {
+    const neverRan: Array<GateOutcome['couldNotRun']> = [
+      { reason: 'binary-missing', detail: 'no dep-guard binary on PATH' },
+      { reason: 'configured-command-missing', detail: 'no such command' },
+      { reason: 'gate-program-refused', detail: 'the program is in the pull request' },
+      { reason: 'version-skew', detail: '0.1.0 is not the pinned 0.2.0' },
+      { reason: 'version-unverified', detail: 'no version' },
+      { reason: 'gate-version-unsupported', detail: 'too old' },
+      { reason: 'trust-base-unverified', detail: 'no version' },
+      { reason: 'preparation-failed', detail: 'the base ref does not resolve' },
+      { reason: 'history-shallow', detail: 'shallow' },
+      { reason: 'spawn-failed', detail: 'spawnSync dep-guard EACCES' },
+      {
+        reason: 'timed-out',
+        detail: 'the version probe was stopped',
+        timedOut: {
+          step: 'version-probe',
+          limitSeconds: 5,
+          elapsedSeconds: 5,
+          limitSource: 'default',
+          signal: null,
+        },
+      },
+    ];
+    for (const couldNotRun of neverRan) {
+      const all = runs(result([ranAndFailed(couldNotRun, null)]));
+      expect(named(all, 'dep-guard')).toBeUndefined();
+      // The umbrella still carries the result about it.
+      expect(named(all, 'conductor')?.results.map((entry) => entry.ruleId)).toEqual([
+        'conductor/gate-failed',
+      ]);
+    }
+  });
+
+  it('decides the emptied-lockfile reasons by whether the head scan exited', () => {
+    const emptied = { reason: 'lockfile-emptied' as const, detail: 'emptied' };
+    expect(gateCheckRan({ couldNotRun: emptied, exitCode: 1 })).toBe(true);
+    expect(gateCheckRan({ couldNotRun: emptied, exitCode: null })).toBe(false);
+    const baseCheck = {
+      reason: 'timed-out' as const,
+      detail: 'stopped',
+      timedOut: {
+        step: 'base-check' as const,
+        limitSeconds: 1,
+        elapsedSeconds: 1,
+        limitSource: 'default' as const,
+        signal: null,
+      },
+    };
+    expect(gateCheckRan({ couldNotRun: baseCheck, exitCode: 1 })).toBe(true);
+    expect(gateCheckRan({ couldNotRun: baseCheck, exitCode: null })).toBe(false);
+    expect(gateCheckRan({ couldNotRun: null, exitCode: 0 })).toBe(true);
+  });
+
+  it('leaves the umbrella run unchanged: gate-failed and gate-missing stay results, and it is false', () => {
+    const missing = outcome({
+      role: 'secrets',
+      product: 'vault-guard',
+      productVersion: null,
+      exitCode: null,
+      couldNotRun: { reason: 'binary-missing', detail: 'no vault-guard binary on PATH' },
+      findings: [failedFinding('conductor/gate-missing')],
+    });
+    const all = runs(result([ranAndFailed({ reason: 'gate-error', detail: 'exited 2' }), missing]));
+    expect(all.map((run) => run.tool.driver.name)).toEqual(['dep-guard', 'conductor']);
+    const umbrella = named(all, 'conductor');
+    expect(umbrella?.results.map((entry) => entry.ruleId).sort()).toEqual([
+      'conductor/gate-failed',
+      'conductor/gate-missing',
+    ]);
+    expect(umbrella?.invocations?.[0].executionSuccessful).toBe(false);
+    // The gate's own did-not-complete notification is on the gate's run,
+    // never on the umbrella's.
+    expect(
+      (umbrella?.invocations?.[0].toolExecutionNotifications ?? []).map(
+        (entry: { descriptor: { id: string } }) => entry.descriptor.id
+      )
+    ).not.toContain('conductor/gate-did-not-complete');
+  });
+});
+
+/**
+ * Issue 142: a consumer that tracks findings over time has to tell a finding
+ * that was removed from one that was silenced in place, so each gate's run
+ * carries the suppression counts that gate reported, keyed by mechanism.
+ */
+describe("each gate's own suppression counts (issue 142)", () => {
+  type Bag = Record<string, any>;
+
+  const withRun = (name: string, extra: Bag, top: Bag = {}): Bag => {
+    const raw = fixture(name) as Bag;
+    return { ...raw, ...top, run: { ...raw.run, ...extra } };
+  };
+  const dep = normalizeDepGuard(
+    withRun('dep-guard-0.2.0-clean.json', {}, { suppressed: 2, ignored: 3, allowed: 4 }),
+    '0.23.1'
+  );
+  const vault = normalizeVaultGuard(
+    withRun('vault-guard-1.4.2-clean.json', {
+      baseline_suppressed: 5,
+      inline_suppressed: 6,
+      config_ignored_files: 7,
+    }),
+    '1.15.5'
+  );
+  const osv = normalizeOsvScanner(
+    fixture('osv-scanner-2.6.0-clean.json'),
+    '2.4.0',
+    false,
+    [],
+    ['a/package-lock.json', 'b/package-lock.json'],
+    readFileSync(path.join(FIXTURES, 'osv-scanner-2.4.0-filtered.stderr.txt'), 'utf8')
+  );
+  const leaks = normalizeGitleaks(fixture('gitleaks-8.30.1-history-clean.json'), '8.30.1', false);
+  const intent = normalizeIntentGuard(fixture('intent-guard-1.2.1-check-passing.json'), '1.13.1');
+
+  const gate = (role: string, product: string, normalized: { run: GateOutcome['run'] }) =>
+    outcome({ role, product, exitCode: 0, findings: [], run: normalized.run } as Partial<GateOutcome>);
+
+  const ALL_FIVE = result([
+    gate('dependencies', 'dep-guard', dep),
+    gate('secrets', 'vault-guard', vault),
+    gate('intent', 'intent-guard', intent),
+    gate('secrets-history', 'gitleaks', leaks),
+    gate('vulnerabilities', 'osv-scanner', osv),
+  ]);
+
+  const countsOf = (runResult: RunResult, product: string): unknown => {
+    const run = sarif(runResult).runs.find((entry) => (entry.tool as Bag).driver.name === product);
+    return (run?.properties as Bag).details.suppressions;
+  };
+
+  it('carries the counts dep-guard, vault-guard and osv-scanner report, each under its own mechanism', () => {
+    expect(countsOf(ALL_FIVE, 'dep-guard')).toEqual({ baseline: 2, ignorePaths: 3, allowedPackages: 4 });
+    expect(countsOf(ALL_FIVE, 'vault-guard')).toEqual({ baseline: 5, inline: 6, ignoredFiles: 7 });
+    expect(countsOf(ALL_FIVE, 'osv-scanner')).toEqual({ 'osv-scanner.toml': 4 });
+  });
+
+  it('says null, never 0, for a gate that reports no suppression count at all', () => {
+    expect(countsOf(ALL_FIVE, 'gitleaks')).toBeNull();
+    expect(countsOf(ALL_FIVE, 'intent-guard')).toBeNull();
+  });
+
+  it('says null, never 0, for a single count the gate did not report', () => {
+    const oldVault = normalizeVaultGuard(fixture('vault-guard-1.4.2-clean.json'), '1.4.2');
+    expect(oldVault.run.details.suppressions).toEqual({ baseline: null, inline: null, ignoredFiles: null });
+
+    const oldDep = normalizeDepGuard(fixture('dep-guard-0.2.0-clean.json'), '0.2.0');
+    expect(oldDep.run.details.suppressions).toEqual({ baseline: 0, ignorePaths: 0, allowedPackages: null });
+
+    // osv-scanner prints a count only when it filtered something, and a
+    // lowered verbosity hides that line, so silence is not a zero.
+    const quietOsv = normalizeOsvScanner(fixture('osv-scanner-2.6.0-clean.json'), '2.6.0', false);
+    expect(quietOsv.run.details.suppressions).toEqual({ 'osv-scanner.toml': null });
+  });
+
+  it('says null for a count that is not a whole number of zero or more', () => {
+    for (const bad of [-1, 1.5, '3', null, 1e400]) {
+      const odd = normalizeVaultGuard(
+        withRun('vault-guard-1.4.2-clean.json', {
+          baseline_suppressed: bad,
+          inline_suppressed: bad,
+          config_ignored_files: bad,
+        }),
+        '1.15.5'
+      );
+      expect(odd.run.details.suppressions).toEqual({ baseline: null, inline: null, ignoredFiles: null });
+    }
+  });
+
+  it('reads an omitted vault-guard baseline count as 0 only beside an inline count', () => {
+    // vault-guard omits run.baseline_suppressed at zero and, from 1.5.0,
+    // always writes run.inline_suppressed.
+    const none = normalizeVaultGuard(
+      withRun('vault-guard-1.4.2-clean.json', { inline_suppressed: 0, config_ignored_files: 0 }),
+      '1.15.5'
+    );
+    expect(none.run.details.suppressions).toEqual({ baseline: 0, inline: 0, ignoredFiles: 0 });
+  });
+
+  it('gives the numbers the text report prints for the same result', () => {
+    const text = renderText(ALL_FIVE, { verbose: true });
+    const line = (product: string): string => {
+      const lines = text.split('\n');
+      const header = lines.findIndex((entry) => new RegExp(`^[a-z-]+  ${product} .*exit 0`).test(entry));
+      return lines.slice(header).find((entry) => /^ {2}threshold /.test(entry)) as string;
+    };
+    const depCounts = countsOf(ALL_FIVE, 'dep-guard') as Bag;
+    const vaultCounts = countsOf(ALL_FIVE, 'vault-guard') as Bag;
+    const osvCounts = countsOf(ALL_FIVE, 'osv-scanner') as Bag;
+
+    expect(line('dep-guard')).toContain(`suppressed ${depCounts.baseline}   ignored ${depCounts.ignorePaths}`);
+    expect(line('vault-guard')).toContain(`suppressed ${vaultCounts.baseline}   ignored not reported`);
+    expect(line('osv-scanner')).toContain(`suppressed ${osvCounts['osv-scanner.toml']} `);
+    // An object is not a fact line, so the text report does not change.
+    expect(text).not.toContain('suppressions');
+  });
+
+  it('carries no counts for a gate that could not run, was deferred, excluded or skipped', () => {
+    const empty = { failOn: null, suppressed: 0, ignored: 0, diagnostics: [], details: {} };
+    const log = renderSarif(
+      result(
+        [
+          outcome({ exitCode: 2, couldNotRun: { reason: 'gate-error', detail: 'exited 2' }, run: empty }),
+          outcome({
+            role: 'secrets',
+            product: 'vault-guard',
+            exitCode: null,
+            couldNotRun: { reason: 'binary-missing', detail: 'no binary' },
+            run: empty,
+          }),
+        ],
+        [{ role: 'vulnerabilities', product: 'osv-scanner', stage: 'ci' }],
+        [{ role: 'intent', product: 'intent-guard', reason: 'no-contract', detail: 'none.' }],
+        [{ role: 'secrets-history', product: 'gitleaks' }]
+      ),
+      '0.1.0'
+    );
+    expect(log).toContain('conductor/gate-did-not-complete');
+    expect(log).toContain('conductor/gate-deferred');
+    expect(log).not.toContain('suppressions');
+  });
+
+  it('changes nothing else in the log: without the new key it is byte for byte the same', () => {
+    const without = result(
+      ALL_FIVE.gates.map((entry) => {
+        const { suppressions: _dropped, ...details } = entry.run.details;
+        return { ...entry, run: { ...entry.run, details } };
+      })
+    );
+    const log = JSON.parse(renderSarif(ALL_FIVE, '0.1.0')) as { runs: Bag[] };
+    let removed = 0;
+    for (const run of log.runs) {
+      if ('suppressions' in run.properties.details) {
+        removed += 1;
+        delete run.properties.details.suppressions;
+      }
+    }
+    expect(removed).toBe(5);
+    expect(JSON.stringify(log, null, 2)).toBe(renderSarif(without, '0.1.0'));
+    // The keys each gate's bag had before issue 142, in their order.
+    expect(log.runs.map((run) => Object.keys(run.properties.details))).toEqual([
+      ['mode', 'corpusBuiltAt', 'lockfileFormat', 'online-flag'],
+      ['filesScanned', 'patternsActive', 'placeholderSkips', 'ignoredReported'],
+      [
+        'contractFound',
+        'contractFrozen',
+        'driftOverall',
+        'driftAction',
+        'driftCategories',
+        'budgetAction',
+        'reasons',
+      ],
+      ['entries-raw', 'entries-distinct'],
+      ['lockfiles', 'sources-with-findings', 'suppressed-by-osv-scanner.toml'],
+    ]);
   });
 });

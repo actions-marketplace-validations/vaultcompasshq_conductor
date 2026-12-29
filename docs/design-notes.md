@@ -39,18 +39,26 @@ them.
 
 ### Why a deferred gate gets no SARIF run
 
-It gets no SARIF run of its own, for the same reason a gate that could not run
+It gets no SARIF run of its own, for the same reason a gate that never ran
 gets none: it produced no tool output, and an empty run named for that product
 would put its name on something it never did.
 
-That rule is written for a gate that never ran, and it currently also covers
-a gate that ran and failed. The SARIF-native shape for the second is its own
-run with `invocations[0].executionSuccessful: false`; that is not done yet,
-because it changes the run list of every log with a failing gate in it. What
-follows from leaving it is that `conductor/gate-failed` in the umbrella's run
-is the only place such a log can say anything about the failure, so that
-finding carries the failing gate's own stderr, trimmed, capped and truncated
-out loud rather than silently. It used to carry only "the gate exited 2,
+A gate that RAN AND FAILED is a different thing, and since 1.0 it gets its own
+run (issue 104): `invocations[0].executionSuccessful: false`, with a
+`conductor/gate-did-not-complete` tool execution notification giving the
+could-not-run reason. Every gate run carries `executionSuccessful`, `true`
+when the gate ran and its output was read. Which reasons count as "ran" is
+one table in `src/output-sarif.ts` (`CHECK_RAN`): the check was spawned and
+then exited with a code that is not a verdict, wrote no report, printed
+output that could not be read, or was stopped at its time limit. A missing
+binary, a refused program, a version skew, a shallow history or a failed
+preparation mean the check was never spawned, and those gates still get no
+run.
+
+The umbrella's `conductor/gate-failed` result is unchanged and still carries
+the failing gate's own stderr, trimmed, capped and truncated out loud rather
+than silently: the result is the alert a reviewer meets, and the gate's run
+is the tool status beside it. It used to carry only "the gate exited 2,
 which it uses for could not run", which a reader with the log and nothing
 else cannot act on: a dogfood run had dep-guard naming an unparseable
 lockfile in the text report and saying nothing in the log beside it.
@@ -73,7 +81,7 @@ gate blocked and was not enforced, on the same screen as the findings, so a
 green exit next to red findings is never a surprise. In SARIF that gate's
 own run carries `properties.enforced: false`, and the `conductor` run
 carries a `conductor/gate-not-enforced` notification as well, because a gate
-that could not run has no run of its own to hang the property on and that is
+that never ran has no run of its own to hang the property on and that is
 exactly the case worth saying out loud. That run's properties bag also
 carries the `stage` the gate ran at, so a log from a commit-stage run is
 distinguishable from a full one rather than looking like the same run with
@@ -191,6 +199,197 @@ on `PATH` still blocks the commit. The hook also survives being run under
 blocked commit is printed there too rather than being cut off by the
 shell.
 
+**The hook can run the node and the conductor that installed it** (issue
+215). `conductor init --hook` writes the absolute path of the node running
+it and of the conductor CLI module itself into the hook. An agent shell that
+loaded no version manager has no `node` on `PATH`, a stale node can come
+first, and a fresh `git worktree` has no `node_modules`; none of them
+changes what the hook runs.
+
+What runs, first match wins: the checkout's own
+`node_modules/.bin/conductor`, as in 1.0.0, because a repository's pinned
+devDependency must not be overridden by a runtime recorded elsewhere; else
+the recorded pair, when both paths are still there; else `conductor` on
+`PATH`. `PATH` itself is, in order: the checkout's `node_modules/.bin`, or
+the recorded install's when the checkout has none (so conductor finds its
+gates in a fresh worktree); the `PATH` the hook was given; the recorded
+node's own directory, so a gate or shim started through
+`#!/usr/bin/env node` finds a node when `PATH` has none, without shadowing
+anything 1.0.0 found first; and last (issue 229) the directory of the
+conductor command that ran init, resolved through its links, so gates a
+global install under its own prefix put beside conductor are found from a
+shell whose `PATH` lacks that directory, again without shadowing anything
+of the same name found earlier. A gate with two candidate names
+(`intent-guard`, then `intent-guard-check`) is looked up name by name across
+all of `PATH`, so its first name in this directory wins over its second name
+found earlier. That directory is recorded only when the command resolves
+to the recorded entry point and sits in another directory; when it is
+outside every git working tree, not only this repository (its
+`node_modules`, a superproject, a sibling checkout): git is asked from the
+directory itself, and anything but "not a git repository" records nothing,
+so a home directory that is itself a git working tree records nothing; when
+it is not the recorded install's `node_modules/.bin`; and when nobody but
+root or, on macOS, an admin (who can already become root) can add a file to
+it or swap it for another (src/init.ts commandDirTrusted). The directory and
+every ancestor up to the root are owned by the current user or root. The
+directory is never world-writable, with no exception for a sticky directory
+such as `/tmp`. An ancestor may be writable by others only with the sticky
+bit, which stops anyone but an entry's owner or root renaming it away, so
+`/tmp` is fine above it. Group write, on the directory or an ancestor
+without the sticky bit, is accepted on darwin only for gid 0 or gid 80
+(admin), as Homebrew documents its bin directory (from that documentation,
+not tested on a real prefix), and on Linux only for the user's private
+group, proved at init (issue 247). That group is the user's primary gid
+from the user database, and it counts as private only when `getent group
+<gid>` gives exactly one line, named as the user, whose password field is
+`x`, `*`, `!` or empty, and whose member list is empty or only the user;
+`getent group` lists exactly one group with that gid, on the same terms;
+and `getent passwd` lists exactly one account with that primary gid, the
+user's own, with the user's name and uid, so any other line with that
+primary gid refuses, whatever its name, a second line for the same uid
+included. getent is run only on Linux, at most once per run of init: when
+every entry refused without a private group is refused for group write
+alone, and each by a group whose gid is the user's primary gid and not 0,
+the only gid a proof could admit (an owner or a world-writable entry stands
+whatever the group, and a sticky ancestor passes whatever its group), and
+whenever a runtime is recorded, since the hook records the gid it proved
+(issue 269); from `/usr/bin/getent` or `/bin/getent`, with
+no shell, `LC_ALL=C` as its whole environment, a time limit and an output
+limit; any error, non-zero exit, time-out, carriage return or line that
+does not parse proves nothing, and group write is then refused as before
+(src/init.ts privateGroupFromGetent). So a umask-002 npm prefix on Ubuntu,
+whose group is the user's own private group, is recorded. Everywhere else
+group write is refused, gid 0 on Linux included. What this cannot see,
+stated plainly: a directory service (sssd, LDAP) with enumeration turned
+off, or one that returns a partial enumeration and still exits 0, can hold
+another account whose primary group is this gid, or a member added to it,
+that `getent passwd` and `getent group` do not list; a group password kept
+in gshadow, which init cannot read, is not seen (a password hash visible in
+the group line itself is refused); and, as with the rest of this rule,
+membership is checked once, at init, so a group root changes later (root is
+already trusted) is not seen. When the rule refuses a directory only
+because it or an ancestor is writable by a group or by others, every entry
+is owned by the user or root, and every other condition above holds, the
+working tree one included, so that removing that write would get it
+recorded as far as init can tell, `conductor init --hook` says which
+directory and which entry, and the ways out. When the user owns every
+refused entry they are: remove group and other write from it (`chmod
+go-w`) and re-run `conductor init --hook`, or put the directory on the
+`PATH` of the shell that makes the commit. When root owns a refused entry,
+init names the nearest such entry, says root owns it, and gives only the
+`PATH` way out. Only the nearest such entry is named, so after it is fixed
+a second run may name another. `--json` carries the same as
+`hookRuntime.commandDirRefused` (`dir`, `writable`, `owner`). A directory
+refused for an owner, or not recorded for any other reason, is not
+reported.
+Ancestors matter because the link's directory and the entry are
+independent: whoever can write an ancestor can swap the recorded directory
+while the recorded node and entry stay intact. Any stat or git failure
+records nothing; so does a broken `.git` file met on the way up, where git
+stops before any working tree above it. The full owner and mode rule is
+checked once, at init, and since issue 255 it is applied to the node, the
+conductor entry point and the install's `node_modules/.bin` as well, on
+each resolved path and every directory above it (src/init.ts
+recordedPathRefusal). The path itself is never world-writable, and
+neither is the node's own directory, sticky bit or not, because the hook
+puts that directory on `PATH`: the sticky bit stops another account
+replacing node there but not adding a file beside it, and a gate is found
+by name. Other directories on the way may be world-writable with the
+sticky bit, as the hook allows. A node or
+an entry that fails is not recorded and nothing is: init says which path,
+which directory and why, with `chmod go-w` when that directory is yours,
+and the hook finds conductor through `node_modules/.bin` and `PATH`, which
+is what the hook would do at the next commit with that node or entry
+anyway. init still exits 0, so on a GitHub hosted runner, whose tool cache
+is mode 0777 without the sticky bit, init records no runtime for the
+runner's node rather than recording one the hook would refuse. An install
+that fails is left out alone, and `--json` says why as
+`hookRuntime.binRefused`. The rule is not applied on Windows, where the
+hook skips its own check. At every commit (issue 242) the hook checks again,
+before it changes `PATH`, each recorded path it is about to use (the
+command directory, the node, the entry and the recorded install), with one
+`id -u` and one `find -prune` over every prefix of each: a prefix that is a
+symbolic link, is owned by neither the current user nor root, or is
+writable by everyone without the sticky bit makes that path unused. A
+second `find -prune` over the directories the hook puts on `PATH` (the
+node's own directory, the recorded install, the command directory) makes
+the path unused when one of them is writable by everyone at all, sticky
+bit or not (issue 255). Group write is tested the same way (issue 269),
+with the groups init admits: wheel or admin on Darwin, the private gid
+recorded at init on Linux, and no group elsewhere. The recorded gid is read
+only as a decimal with no leading zero; any other value admits no group.
+The sticky bit excuses a directory above a recorded path, never a recorded
+file, for group write and for write by everyone alike. The hook does not
+call getent at commit. The
+command directory and the install are then not put on `PATH`, nor is the
+node's directory, and a failed node or entry falls back to the conductor on
+`PATH`, naming the path on stderr. A recorded path that is not there when
+the check runs is not used in that commit, even if it is there by the time
+it would be, and the nearest directory above it that is there is checked
+instead, since that is where it could be made. `find` and `id` are the ones
+on `PATH`, else `/usr/bin`'s, else `/bin`'s; when one of them is found and
+fails, nothing recorded is used, and when neither place has one of them
+the hook says so in one line and uses nothing recorded either. So a path under `/tmp` removed and made
+again by another user is caught by its owner. What this does not catch:
+a change between the check and the use
+(this narrows the window, it does not close it); access control lists;
+and a hook written by 1.2.2 or earlier, which does not re-check group
+write until `conductor init --hook` is re-run.
+A hook written by 1.2.0 or earlier has none of this until `conductor init
+--hook` is re-run. Do not install conductor into a shared temporary
+directory. The check is skipped under Git for Windows (`OSTYPE` or
+`MSYSTEM`), not verified there. Its tests run locally with BSD find
+(macOS), and the CI job runs them on ubuntu, with GNU find and dash as
+`/bin/sh`; busybox find (Alpine) is untested. A side effect:
+where a path on the way is owned by another account (multi-user Homebrew,
+root committing in a user's checkout, a second local user, a bind mount or
+NFS home mapped to another uid), the recorded paths are not used, and a
+gate found only in the command directory is reported `binary-missing`. On Windows, where there is no
+uid, the owner tests are skipped, and a directory is not expected to be
+recorded at all: Node reports a directory's mode with write for everyone
+unless it has the read-only attribute, so the drive root and any such
+ancestor read as world-writable without the sticky bit (reasoned from how
+Node reports the mode there, not verified on Windows). A directory
+that is empty or holds a `:` is never added, and nothing is appended to an
+empty `PATH` with a leading separator, which would put the current
+directory on it; the recorded node still runs by its absolute path.
+
+Worktrees share the main checkout's hooks, so run `conductor init --hook`
+from the main checkout. From a linked worktree with no `core.hooksPath`
+init refuses the hook and says so in one sentence: that worktree's own git
+directory is not where git looks for hooks, and the shared hooks directory
+is outside the worktree. With a `core.hooksPath` inside the worktree it
+writes there as usual, recording nothing, since that file is in the
+working tree.
+
+An edit confined to the three `conductor_*` lines, kept in the single-quoted
+form the hook writes, still reads as conductor's own hook, and re-running
+`conductor init --hook` replaces it without asking; any other edit is
+refused as changed-since-init.
+
+The paths belong to one machine, so they are recorded only into a hook file
+that, resolved through every symbolic link on its way, sits under the git
+common directory, which git never tracks. husky's tracked hook, a
+`core.hooksPath` in the working tree, or a `.git/hooks` or hook file linked
+into the working tree, records nothing and finds conductor through
+`node_modules/.bin` and `PATH` as before; init says so. The paths come from
+the running process, never from a file in the repository. Each is resolved
+through its symbolic links, and the resolved path is both the one checked
+and the one written, so a tracked link cannot redirect the hook on another
+branch. A resolved path inside the working tree is recorded only under
+`node_modules`, the install the hook already searched, because a checkout
+could change any other file there. Each path is written as one
+single-quoted shell word. When a recorded path is gone or not executable
+the hook says which and falls back to `PATH`; when nothing is found there
+either it blocks the commit and exits 1.
+
+**A hook that could not run says so on its last line, in one sentence**:
+that the commit was not checked, why, and the fix, naming the path it
+looked in or the recorded path that is gone. Last, so a caller that keeps
+only the tail of the output still sees it. Exit statuses are unchanged: 1
+when no conductor was found, 126 and 127 passed through when it was found
+and could not start.
+
 ## Hook managers
 
 Two of the three gates write a marker comment into the hook they install,
@@ -204,7 +403,10 @@ reports before running `--adopt` on a hook you did not write.
 A relative `core.hooksPath` is resolved against the working-tree root,
 which is where git actually looks. An absolute one pointing outside the
 repository is refused rather than written to, since that directory serves
-every repository on the machine.
+every repository on the machine. When the directory `core.hooksPath` names
+does not exist, git runs no pre-commit hook at all, and init says so: in
+the refusal for one outside the repository, and beside the write for one
+inside it, which init creates.
 
 **Where git looks is not always the file to write.** husky 9 points
 `core.hooksPath` at `.husky/_`, a generated and gitignored directory it
@@ -338,6 +540,59 @@ beside the 1-based `startColumn` mapped from it. No location is invented:
 a finding with no known line gets no region, and a finding about a missing
 binary gets no location at all.
 
+**Every gate run says whether its execution succeeded.** Each gate's run
+carries `invocations[0].executionSuccessful`: `true` when the gate ran and
+its output was read, `false` when it ran and did not complete, with a
+`conductor/gate-did-not-complete` notification giving the reason. A gate that
+ran and failed gets that run even with no findings of its own; a gate that
+never ran gets none (see "Why a deferred gate gets no SARIF run" above). The
+`conductor` run's own `executionSuccessful` is `false` whenever any gate
+could not run, ran or not.
+
+**Each gate's run carries the suppression counts that gate reported.** A
+consumer that compares two logs sees a finding disappear both when it was
+fixed and when it was silenced in place. The counts tell it which may have
+happened. They are in the gate's own run, at
+`runs[].properties.details.suppressions`, keyed by the mechanism that did the
+suppressing:
+
+| Gate | Key | What the gate counted |
+| --- | --- | --- |
+| dep-guard | `baseline` | findings its baseline file removed |
+| dep-guard | `ignorePaths` | findings its `ignorePaths` setting removed |
+| dep-guard | `allowedPackages` | package names an `allow` entry cleared (packages, not findings) |
+| vault-guard | `baseline` | findings its baseline file removed |
+| vault-guard | `inline` | findings an inline `vault-guard: ignore-line` or `ignore-next-line` comment removed |
+| vault-guard | `ignoredFiles` | files its config's `ignore` list kept out of the scan (files, not findings) |
+| osv-scanner | `osv-scanner.toml` | advisories osv-scanner.toml filtered, once per advisory per lockfile |
+| gitleaks, intent-guard | none: `suppressions` is `null` | the gate reports no suppression count |
+
+- A number, 0 included, is what the gate said. `null` means it was not
+  reported, and is never written as 0: the gate is older than the count, or
+  has no such count. osv-scanner prints its count only when it filtered
+  something, so its count is `null` rather than 0 on a run that filtered
+  nothing.
+- gitleaks does honour an inline allow comment, an ignore file and a baseline.
+  It says nothing about how many findings they removed, so its `null` is not a
+  statement that nothing was silenced.
+- vault-guard leaves its baseline count out of its output at zero. conductor
+  writes 0 for it only when the inline count is there, which vault-guard has
+  written on every run since the release that documented both.
+- A run with no `suppressions` key has no counts to give: the gate ran and did
+  not complete (`executionSuccessful` is `false`), or osv-scanner read no
+  packages. A gate that was deferred, skipped or never ran has no run at all.
+- The numbers are the ones the text report prints for the same run where it
+  prints them: `suppressed` is `baseline` (or `osv-scanner.toml`), and
+  dep-guard's `ignored` is `ignorePaths`. vault-guard's `ignored not reported`
+  is about findings, which it does not count; `ignoredFiles` counts files. The
+  text report also prints 0 where the log says `null`. vault-guard's inline
+  comments appear there as one `suppression.inline` note per file.
+
+These are counts and not SARIF `result.suppressions`, because that field
+belongs to a result, and no gate hands conductor the findings it suppressed.
+Writing one would mean inventing a result. The counts change no verdict,
+finding or exit code.
+
 **A statement about coverage or configuration is a notification, not a
 finding.** Three of the umbrella's own statements are about how much of the
 policy a run represents rather than about anybody's code: a gate deferred to
@@ -409,6 +664,14 @@ Several candidates are ranked: a stem **equal** to the slug first, then the
 **longest** stem, and only then the newest name. Newest alone was the rule,
 and it put a pull request against another feature's requirements: a vaguer
 spec carrying a later date beat the one named for the branch.
+
+Superseded in 0.11.0 by docs/superpowers/specs/2026-10-17-intent-spec-auto-selection.md:
+candidacy is a whole-token run rather than a substring, the stem-length key
+is replaced by the number of shared significant words and then the longest
+shared word, a tie between two different specs chooses nothing and is
+reported as `intent-guard/spec-ambiguous`, and a choice on one shared word
+or on word length alone is reported as weak. The lexical tie-break below
+still applies among files with the same stem.
 
 The newest-name tie-break is still a lexical one, so **date every spec**.
 Where two names reduce to the same stem and one has no `YYYY-MM-DD-`
@@ -560,11 +823,25 @@ TUF outage. What had not been considered was what that predicted event would
 
 So the rules this section exists to state:
 
-**A fail-closed check must not sit in front of the line that makes the tool
-reachable.** The `PATH` write is bookkeeping, not a privilege grant: the gates
-step is skipped when install fails regardless. Ordering it first costs nothing
-and means no future fail-closed check added to that step inherits a
-missing-binary disguise.
+**What a later step needs in order to say "could not run" is keyed on a
+verification output, never on whether a tool is reachable, and the install
+goes on `PATH` only once it is verified.** This rule replaced an earlier one
+on 2026-10-13. The earlier rule said a fail-closed check must not sit in
+front of the line that makes the tool reachable, and called the `PATH` write
+"bookkeeping, not a privilege grant", because the gates step is skipped when
+install fails. That was false. The render and post steps run `if: always()`,
+so they run after a failed install step, and the runner honours the file
+commands that step wrote before failing; the post step holds the job token.
+An early `PATH` entry therefore put the bins of a package that had FAILED
+verification (npm links bins even under `--ignore-scripts`, so a bin named
+`node`, `gh` or `bash` is enough) ahead of the system's own in the one step
+with a write token (audit finding F1, 2026-10-12). The missing-binary
+disguise the old rule prevented is prevented differently now: conductor is
+invoked by absolute path, and the render step branches on `verification-ok`
+rather than reaching for a binary, so a failed audit still reads as a
+refusal. The comment step also runs `node` and `gh` by absolute paths
+resolved in the action's first step, before anything is installed. The
+design is in docs/superpowers/specs/2026-10-13-action-path-after-signature-audit.md.
 
 **A check that can fail must say why.** The audit is captured rather than
 allowed to die bare, and its reason is recorded and reported. Fail-closed is
@@ -576,6 +853,16 @@ genuinely needs it. dep-guard, vault-guard and intent-guard already call their
 own binaries by absolute path and document it as resistance to a workflow that
 prepends its own `node_modules/.bin`. Conductor resolving *itself* by name was
 an inconsistency with a rationale already written down elsewhere in the family.
+
+**The audit is retried once, not more.** The same transient attestation
+failure recurred on 2026-09-29 (issue #81) and again cleared on a re-run with
+nothing wrong, so a failing audit is now run exactly one more time after a
+five second pause. One retry is enough to absorb a one-off endpoint hiccup. A
+second and third would only stretch a real outage and give a bad tree more
+draws at looking clean. Fail-closed is unchanged: a second failure exits
+non-zero with the second attempt's reason, and `verification-ok` is written
+only after an audit has passed. A pass on the retry says so in a workflow
+notice, so the flake is visible rather than silently absorbed.
 
 **A gate that could not run says so on the pull request.** The comment step
 runs the umbrella only when the install step positively recorded that

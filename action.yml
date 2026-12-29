@@ -16,7 +16,8 @@ inputs:
   base-ref:
     description: >-
       The ref the intent gate measures the branch against. Leave it empty on a
-      pull request and conductor uses origin/$GITHUB_BASE_REF itself; set it to
+      pull request and conductor uses the base branch itself (the private
+      refs/conductor/trust-base, else refs/remotes/origin/$GITHUB_BASE_REF); set it to
       run the pull-request flow somewhere that variable is not set.
     default: ''
   trust-base:
@@ -24,18 +25,27 @@ inputs:
       Pull-request mode. The ref every rule is read from: the umbrella's own
       .guardrails.yaml and every control input of the gates that support it.
       Leave it empty and, on a pull_request event, the action passes
-      origin/$GITHUB_BASE_REF itself; on any other event it passes nothing and
+      refs/conductor/trust-base itself (a private ref it fetches the base
+      branch into; the job needs contents: read); on any other event it passes nothing and
       behaviour is unchanged. Set it to name the ref explicitly, for a
-      platform where GITHUB_BASE_REF is not set. There is deliberately no
-      value that turns pull-request mode off: base-ref judging is the floor
-      and not a knob, and on a pull_request event the workflow file itself
-      comes from the pull request's own ref, so an opt-out here would be
-      settable by the pull request it exists to judge.
+      platform where GITHUB_BASE_REF is not set. On a pull_request or
+      pull_request_target event this input is refused outright, in the
+      validate step: on pull_request the workflow file is the pull request's
+      own, so a value here that redirects the trust base is settable by the
+      thing it judges; on pull_request_target the workflow file is the base
+      branch's own instead, but the input is refused there too, since
+      pull-request mode already derives the trust base on both events. There
+      is deliberately no value that turns pull-request mode off: base-ref
+      judging is the floor and not a knob, and on a pull_request event the
+      workflow file itself comes from the pull request's own ref, so an
+      opt-out here would be settable by the pull request it exists to judge.
     default: ''
   spec:
     description: >-
       An explicit spec for the intent gate, outranking a Spec: line in the pull
-      request body and the branch-name convention.
+      request body and the branch-name convention. On a pull-request run the
+      spec is read from the base ref, and a frozen contract on the base takes
+      precedence over it.
     default: ''
   output:
     description: >-
@@ -54,22 +64,22 @@ inputs:
       range would hand that decision to whatever the registry served on the
       morning of the run. The pin is only as protected as the workflow file
       is; see the note above the install step.
-    default: 0.4.5
+    default: 1.4.0
   dep-guard-version:
     description: >-
       The exact version of the dependency gate this action installs. Same
       rule as conductor-version.
-    default: 0.7.0
+    default: 0.23.1
   vault-guard-version:
     description: >-
       The exact version of the secrets gate this action installs. Same rule
       as conductor-version.
-    default: 1.8.0
+    default: 1.15.5
   intent-guard-version:
     description: >-
       The exact version of the intent gate this action installs. Same rule as
       conductor-version.
-    default: 1.5.2
+    default: 1.13.1
   pr-comment:
     description: >-
       Set to exactly "true" to post conductor's own text report as a pull
@@ -94,6 +104,32 @@ inputs:
       over one shared comment. Leave it empty (the default) and the built-in
       marker is used, which keeps existing behaviour unchanged.
     default: ''
+  advisory:
+    description: >-
+      Set to exactly "true" to make a blocking finding advisory: it no longer
+      fails this run, so the check can be left out of branch protection
+      without swallowing anything else. A gate that could NOT run is
+      unaffected and still fails the run: this input changes what a FINDING
+      does, never what a broken gate does, so a crashed install or a missing
+      policy on the base ref still shows red rather than a silent green.
+      Passed straight through as conductor run's own --advisory flag. The one
+      run that decides the job's exit code also renders the pull request
+      comment's text report (see --text-report), so the comment's verdict
+      line and its verdict token match the job's actual exit code. Off by
+      default, so an existing consumer is unaffected.
+    default: 'false'
+  preview:
+    description: >-
+      On a pull request whose policy file switches a gate on or off or moves
+      its stage, also run each such gate once more under the proposed rules
+      and print what it would have said, after the verdict line, in its own
+      labelled block. The preview decides nothing: it never changes the exit
+      code, the verdict, the SARIF results or the verdict token. Set to
+      exactly "true" (the default) to ask for it; any other value leaves it
+      off. Passed as conductor run's own --preview flag, and only when the
+      installed conductor lists that flag.
+    required: false
+    default: 'true'
 
 outputs:
   sarif:
@@ -101,10 +137,69 @@ outputs:
       The SARIF log this action wrote, relative to the workspace rather than to
       working-directory, since that is where the caller's upload step runs.
     value: ${{ steps.gates.outputs.sarif }}
+  verdict:
+    description: >-
+      The verdict token of the run that decided this job's exit code: one of
+      pass, nothing-checked (exit 0 but nothing was checked: no gate ran, or
+      every gate that ran had nothing to scan, no contract or an empty change set), advisory-blocked
+      (N), unenforced-findings (N), blocked (N),
+      could-not-run, or, on a pull request into the default branch that adds
+      the first .guardrails.yaml, proposal (N) or proposal-nothing-checked
+      (exit 0 and NOTHING WAS ENFORCED, because the base branch has no policy
+      yet; N would block once it does), spelled exactly as the second line of
+      the text report carries it. It is a label for conductor's own exit
+      decision and decides nothing itself. The token is validated against the exit status before
+      it is published: a token that does not match it is replaced by
+      could-not-run (non-zero exit) or unknown (exit 0, with no readable
+      token or none consistent with the exit status). could-not-run also when
+      the gate packages could not be verified and so no gate ran. Empty when the installed conductor-version
+      predates the token (it has no --text-report), and when the run stopped
+      before the install step got as far as the audit.
+    value: ${{ steps.gates.outputs.verdict || steps.install.outputs.verdict }}
 
 runs:
   using: composite
   steps:
+    # NODE AND GH FOR THE COMMENT STEP, RESOLVED BEFORE ANYTHING IS INSTALLED.
+    #
+    # The "Post the report" step holds the job token and runs node, which runs
+    # gh. Both used to be resolved by bare name there, against a PATH that
+    # carried the gate install prefix, and that step runs if: always(), so it
+    # ran after a FAILED signature audit with whatever bins the unverified
+    # packages had linked (audit finding F1, 2026-10-12; --ignore-scripts
+    # stops lifecycle scripts, not bin links). The install step now writes the
+    # prefix to GITHUB_PATH only after the audit passes; this step is the
+    # second half: absolute paths, resolved here, first, before this action
+    # has installed or written anything, and handed to the post step as
+    # outputs.
+    #
+    # FIRST and UNCONDITIONAL, so it has run whichever later step fails, and
+    # it never fails itself: a tool that is not found is an empty output,
+    # which the post step turns into a warning and no comment. Any hit under
+    # the gate prefix is skipped, which matters only when this action runs
+    # twice in one job and the first run's PATH entry is already in place.
+    # Shell builtins only (type, case, printf), so nothing here is itself
+    # resolved from PATH. No token in its environment.
+    - name: Resolve node and gh for the comment step
+      id: tools
+      shell: bash
+      env:
+        GATE_PREFIX: ${{ runner.temp }}/conductor-gates
+      run: |
+        set -u
+        pick() {
+          local found candidate=""
+          while IFS= read -r found; do
+            case "$found" in
+              "$GATE_PREFIX"/*) ;;
+              /*) if [ -z "$candidate" ]; then candidate="$found"; fi ;;
+            esac
+          done <<< "$(type -P -a "$1" 2>/dev/null || true)"
+          printf '%s' "$candidate"
+        }
+        printf 'node=%s\n' "$(pick node)" >> "$GITHUB_OUTPUT"
+        printf 'gh=%s\n' "$(pick gh)" >> "$GITHUB_OUTPUT"
+
     # THE PROGRAMS COME FROM OUTSIDE THE TREE THEY JUDGE. Until 0.4.0 this
     # action installed nothing and ran the repository's own
     # node_modules/.bin/conductor, which put the whole family of programs
@@ -148,6 +243,8 @@ runs:
         # as the gates step below, which reads the same value for the same
         # event. See the comment on the gate itself for why it is declared.
         GITHUB_BASE_REF: ${{ github.base_ref }}
+        # Read here only to be refused on a pull request; see the check below.
+        TRUST_BASE: ${{ inputs.trust-base }}
       run: |
         set -eu
 
@@ -199,10 +296,14 @@ runs:
         # one that predates the rule that would have caught it, clear the shape
         # check, and be judged by the rule set it chose for itself. That is not
         # hypothetical, and not only for one input: EVERY ONE of the four has
-        # published versions below its constant here. Counted from the registry
-        # on 2026-09-18, 46 of them: conductor 0.2.0 through 0.3.0 is 6 below
-        # 0.4.0, dep-guard 8 below 0.6.0, vault-guard 25 below 1.7.0, and
-        # intent-guard 7 below 1.5.2, intent-guard 1.4.0 among them.
+        # published versions below its constant here. 68 of them: the registry
+        # count of 2026-10-04 (conductor 13 below 0.8.0, dep-guard 12 below
+        # 0.10.0, vault-guard 27 below 1.9.0, intent-guard 10 below 1.8.0)
+        # plus the versions each constant has since passed (conductor 0.8.0,
+        # vault-guard 1.9.0, intent-guard 1.8.0, and for dep-guard 0.10.0,
+        # 0.10.1 and the withdrawn 0.11.0), so conductor 14 below 0.8.1,
+        # dep-guard 15 below 0.11.1, vault-guard 28 below 1.9.1 and
+        # intent-guard 11 below 1.8.1, intent-guard 1.4.0 among them.
         #
         # This is the same class of hole as an input that turns pull-request
         # mode off, which the trust-base input above refuses to offer for
@@ -219,14 +320,15 @@ runs:
         # the one event where the workflow file is written by the side under
         # judgment, is refused.
         #
-        # SEPARATE CONSTANTS FROM ANY FLAG FLOOR, and the two must not be
-        # merged even where they hold the same number. TRUST_BASE_MIN_VERSION
-        # in src/gate-runner.ts is FLAG COMPATIBILITY: the oldest build of each
-        # gate that understands --trust-base, raised in the commit that starts
-        # passing a newer flag. These are THE TESTED VERSIONS THIS TAG SHIPS,
-        # and they move with the pins above. One constant serving both is how
-        # raising one silently raises the other. They already disagree:
-        # intent-guard's floor is 1.4.0 and this tag ships 1.5.2.
+        # SEPARATE CONSTANTS FROM ANY FLOOR, and the two must not be merged
+        # even where they hold the same number. TRUST_BASE_MIN_VERSION in
+        # src/gate-runner.ts is the oldest build of each gate conductor will
+        # run on a pull-request run, wherever it was installed from. These are
+        # THE TESTED VERSIONS THIS TAG SHIPS, and they move with the pins
+        # above. One constant serving both is how raising one silently raises
+        # the other. As of this tag dep-guard shows the difference: its constant
+        # here is 0.23.1, floor 0.10.1; vault-guard 1.15.5, floor 1.9.1;
+        # intent-guard 1.13.1, floor 1.8.1. Raising a constant need not raise one.
         #
         # COMPARED AGAINST THESE HARDCODED CONSTANTS, never against anything
         # derived from an input. An input looks identical whether the consumer
@@ -239,20 +341,22 @@ runs:
         # vaultcompasshq/conductor at a tag. A LOCAL-PATH reference instead,
         # the ./ form, reads action.yml out of the pull request's OWN tree, so
         # these constants are author-controlled there and this rule protects
-        # nothing. This repository's own workflows reference it that way, which
-        # is the usual reason to.
-        TAG_CONDUCTOR_MAJOR=0
+        # nothing. This repository's own .github/workflows/self-check.yml is
+        # the one workflow that references the action with ./ (advisory, a
+        # read-only token, no secrets), and a test holds it to being the only
+        # one.
+        TAG_CONDUCTOR_MAJOR=1
         TAG_CONDUCTOR_MINOR=4
-        TAG_CONDUCTOR_PATCH=5
+        TAG_CONDUCTOR_PATCH=0
         TAG_DEP_GUARD_MAJOR=0
-        TAG_DEP_GUARD_MINOR=7
-        TAG_DEP_GUARD_PATCH=0
+        TAG_DEP_GUARD_MINOR=23
+        TAG_DEP_GUARD_PATCH=1
         TAG_VAULT_GUARD_MAJOR=1
-        TAG_VAULT_GUARD_MINOR=8
-        TAG_VAULT_GUARD_PATCH=0
+        TAG_VAULT_GUARD_MINOR=15
+        TAG_VAULT_GUARD_PATCH=5
         TAG_INTENT_GUARD_MAJOR=1
-        TAG_INTENT_GUARD_MINOR=5
-        TAG_INTENT_GUARD_PATCH=2
+        TAG_INTENT_GUARD_MINOR=13
+        TAG_INTENT_GUARD_PATCH=1
 
         # ONE COMPARISON, CALLED FOUR TIMES. Four hand-written copies would be
         # four places for one to drift into a weaker shape, on a check where
@@ -299,8 +403,9 @@ runs:
           if pin_not_backward "$2" "$3" "$4" "$5"; then
             return 0
           fi
-          printf 'conductor: on a pull request the %s input may not ask for a version older than the one this action tag ships. It asks for %s, and this tag ships %s.%s.%s.\n' \
-            "$1" "$2" "$3" "$4" "$5" >&2
+          printf 'conductor: refused the %s input on this pull request: it asks for %s, which is older than %s.%s.%s, the version this action tag ships, and a pull request may not pin a gate backward. Fix: remove the input, or raise it to %s.%s.%s or later.\n' \
+            "$1" "$2" "$3" "$4" "$5" "$3" "$4" "$5" >&2
+          printf 'conductor: the line to write: %s: %s.%s.%s\n' "$1" "$3" "$4" "$5" >&2
           pin_status=1
         }
 
@@ -337,6 +442,65 @@ runs:
           fi
         fi
 
+        # ON A PULL REQUEST, AN EXPLICIT trust-base INPUT IS REFUSED OUTRIGHT
+        # (issue #58).
+        #
+        # THE HOLE. refuseTrustBaseRef (src/trust-base.ts) refuses a ref that
+        # resolves to HEAD's own commit or to HEAD's own tree, which covers
+        # HEAD itself and an UNMOVED origin/<pr-branch>. Once the base branch
+        # has moved, origin/<pr-branch> no longer matches either test, so a
+        # same-repo pull request could set trust-base to its own branch, in
+        # its OWN workflow file, and have conductor read .guardrails.yaml from
+        # the pull request after all. At that point the pull request controls
+        # the whole policy, which is the one thing pull-request mode exists to
+        # prevent. dep-guard's own base input took this stronger line for
+        # exactly this reason (0.8.0): on a pull_request event an explicit
+        # value is refused outright rather than merely checked against HEAD.
+        # Same rule here.
+        #
+        # THE SAME EVENT TEST as the backward-pin rule above and as the gates
+        # step's own branch: GITHUB_BASE_REF non-empty, declared in THIS
+        # step's own env mapping from github.base_ref, so it cannot come from
+        # the workflow file even if the platform guarantee failed. See the
+        # comment on the backward-pin rule's own copy of this test for the
+        # two lines of defence behind it.
+        #
+        # BOTH EVENTS, AND FOR DIFFERENT REASONS. On pull_request the workflow
+        # file IS the pull request's own, so a trust-base input here is
+        # settable by the thing it judges. On pull_request_target the
+        # workflow file is the BASE branch's own instead, so that particular
+        # attack does not apply there -- but the input is refused on that
+        # event too, because pull-request mode already derives the trust base
+        # on both events (the fetch step and this gates step pass the base
+        # branch's commit id whichever one fired), and an explicit
+        # redirect has no legitimate use on either.
+        #
+        # OFF BOTH EVENTS -- push, schedule, workflow_dispatch, merge_group,
+        # or a platform where GITHUB_BASE_REF is not set at all -- this input
+        # keeps working exactly as before, since that is what it exists for:
+        # naming the ref explicitly somewhere GITHUB_BASE_REF is not set could
+        # never be a pull request this rule needs to refuse.
+        #
+        # THE FIX IS TO REMOVE THE INPUT, never to set it to some other value:
+        # the action already derives the base branch's commit itself on this
+        # event, which is the base branch's own commit at the time the job
+        # runs and is exactly what pull-request mode requires.
+        #
+        # WHAT THIS DOES NOT CLOSE, stated because the obvious summary is
+        # wider than the rule. Nothing here stops a pull request that edits
+        # the WORKFLOW FILE itself: on pull_request that is the pull
+        # request's own file, so it could delete this step, move the uses:
+        # pin to a tag published before this check existed, or remove the
+        # gates step's own derivation entirely. The control for a workflow
+        # edit is branch protection on the base branch with review required
+        # for .github/workflows, exactly as the backward-pin rule above
+        # already says, and nothing in this step can substitute for it.
+        if [ -n "${GITHUB_BASE_REF:-}" ] && [ -n "${TRUST_BASE:-}" ]; then
+          echo "conductor: the trust-base input may not be set on a pull_request or pull_request_target event. It was set to \"${TRUST_BASE}\"." >&2
+          echo "On pull_request the workflow file is the pull request's own; on pull_request_target it is the base branch's own. Either way pull-request mode already derives the trust base itself. REMOVE the input: the action fetches the base branch and derives its commit itself." >&2
+          exit 1
+        fi
+
     # UNCONDITIONAL, on push and on pull_request alike, so there is one code
     # path. A conditional install would mean the action behaves one way on the
     # runs that matter and another way everywhere else, and the everywhere-else
@@ -364,8 +528,31 @@ runs:
         DEP_GUARD_VERSION: ${{ inputs.dep-guard-version }}
         VAULT_GUARD_VERSION: ${{ inputs.vault-guard-version }}
         INTENT_GUARD_VERSION: ${{ inputs.intent-guard-version }}
+        # The pause before the single retry of the signature audit. The test
+        # harness sets it to 0.
+        AUDIT_RETRY_DELAY_SECONDS: '5'
       run: |
         set -eu
+        # THE GATE PREFIX OFF THIS STEP'S OWN PATH, before any command runs.
+        # A second use of this action in one job (a monorepo running it per
+        # package) installs into the same prefix, and the first use's
+        # GITHUB_PATH entry for it is live here. The npm install below puts
+        # new, not yet verified bins into that directory, and bash looks up
+        # tr, sed and sleep for the first time after it: a planted one would
+        # run here on a failed audit and could append verification-ok=true to
+        # GITHUB_OUTPUT. Dropping the entry for this step alone costs nothing,
+        # since nothing in it needs a gate (review of 1b.2, item 2). Builtins
+        # only until PATH is rebuilt.
+        conductor_clean_path=""
+        IFS=':' read -r -a conductor_path_parts <<< "$PATH"
+        for conductor_part in ${conductor_path_parts[@]+"${conductor_path_parts[@]}"}; do
+          case "$conductor_part" in
+            "$npm_config_prefix" | "$npm_config_prefix"/*) ;;
+            *) conductor_clean_path="${conductor_clean_path:+$conductor_clean_path:}$conductor_part" ;;
+          esac
+        done
+        PATH="$conductor_clean_path"
+        hash -r
         mkdir -p "$npm_config_prefix"
 
         # THE VERIFICATION BELOW NEEDS A RECENT npm, AND SAYS SOMETHING
@@ -459,7 +646,7 @@ runs:
 
         if [ "$NPM_OK" -ne 1 ]; then
           printf '::error::conductor: npm %s cannot verify package signatures. This action needs npm 10.5.2 or newer; below that, npm reports valid packages as tampered with because its own bundled keys are stale.\n' "$NPM_VERSION"
-          printf '::error::Pin a Node release that carries a newer npm: 20.13.0 or later, or 22.1.0 or later. A bare major is not enough, because Node 22.0.0 ships npm 10.5.1. Or pin vaultcompasshq/conductor@v0.4.0, which does not verify.\n'
+          printf '::error::Pin a Node release that carries a newer npm and meets the engines field of conductor (node >=22): 22.1.0 or later. A bare major is not enough, because Node 22.0.0 ships npm 10.5.1. Or pin vaultcompasshq/conductor@v0.4.0, which does not verify.\n'
           exit 1
         fi
 
@@ -474,6 +661,13 @@ runs:
         # Checked against the real registry rather than assumed to carry over
         # from any one gate: all four install and report their own versions
         # correctly with the flag set.
+        #
+        # Exactly four, and deliberately not six. The two external gates
+        # (gitleaks, osv-scanner) are installed by the adopter's own workflow
+        # step, pinned and checksummed there; conductor downloads no
+        # third-party binary and this action has no input for either. A
+        # policy that enables one of them on a runner without it gets
+        # could-not-run, with the install step named in the report.
         npm install -g --ignore-scripts \
           "@vaultcompass/conductor@$CONDUCTOR_VERSION" \
           "@vaultcompass/dep-guard@$DEP_GUARD_VERSION" \
@@ -519,24 +713,7 @@ runs:
         # EMISSINGSIGNATUREKEY, and a sigstore or TUF outage does the same to
         # everyone at once. Documented in the README rather than left to be
         # discovered from a red required check.
-        # BEFORE the signature audit, deliberately. This line is bookkeeping,
-        # not a privilege grant: the gates step does not run when this step
-        # fails, so an early PATH entry grants nothing. Ordered AFTER a
-        # fail-closed check instead, the failure mode is a later step
-        # reporting a missing binary, which is what the 2026-09-22 incident
-        # looked like from the outside and is why nobody read it as a refusal
-        # for two days. See docs/design-notes.md, "Why a failed signature
-        # check must say so".
         #
-        # The umbrella resolves each GATE by NAME, which is the reason the
-        # prefix goes on PATH at all. Conductor itself is invoked by absolute
-        # path, so this line is not what makes the umbrella reachable.
-        #
-        # THE LAYOUT ASSUMED HERE IS THE LINUX AND MACOS ONE, where a global
-        # install puts its shims in <prefix>/bin. On Windows npm puts them in
-        # the prefix directory itself, so this line would put an empty
-        # directory on PATH and every gate would then be reported missing.
-        printf '%s\n' "$npm_config_prefix/bin" >> "$GITHUB_PATH"
         # CAPTURED rather than left to die bare, and this is the whole of the
         # change: fail-closed is unchanged. The exit below is still non-zero
         # and the gates step still does not run. What is different is that the
@@ -551,9 +728,36 @@ runs:
         # In a subshell, so the cd cannot leak into anything added after it.
         # `|| audit_status=$?` is exempt from `set -e`, the same idiom the
         # pull request comment step already uses to guard its mktemp.
+        #
+        # RETRIED ONCE, and only once. Twice in a week (2026-09-22 and
+        # 2026-09-29) a transient registry attestation failure turned an
+        # advisory run red with nothing wrong: both cleared on a plain re-run
+        # and the flagged package was verified untouched both times. So a
+        # failing audit is run exactly one more time after a short pause.
+        # Fail-closed is unchanged: if the second attempt also fails, the step
+        # fails with the second attempt's reason and exit status. More than one
+        # retry would only lengthen a real outage and give a bad tree more
+        # chances to look clean. `verification-ok` is still written only after an audit has
+        # actually passed. See issue #81.
         audit_status=0
         audit_out="$( ( cd "$npm_config_prefix/lib" && npm audit signatures ) 2>&1 )" || audit_status=$?
-        printf '%s\n' "$audit_out"
+        # CARRIAGE RETURNS STRIPPED from the raw print, both attempts (issue
+        # #83). A lone CR is a line terminator to the runner's log reader, so
+        # text after one in npm's output would start a fresh line and be
+        # honoured as a workflow command. The same reasoning as the tr
+        # flattening on the error and notice arguments below; this print is
+        # the one place that still emitted the bytes as they came.
+        printf '%s\n' "$audit_out" | tr -d '\r'
+        if [ "$audit_status" -ne 0 ]; then
+          first_reason="$(printf '%s' "$audit_out" | tr '\n\r\t' '   ' | sed 's/  */ /g')"
+          sleep "$AUDIT_RETRY_DELAY_SECONDS"
+          audit_status=0
+          audit_out="$( ( cd "$npm_config_prefix/lib" && npm audit signatures ) 2>&1 )" || audit_status=$?
+          printf '%s\n' "$audit_out" | tr -d '\r'
+          if [ "$audit_status" -eq 0 ]; then
+            printf '::notice::conductor: the registry signature audit failed once and passed on retry; the first attempt said: %s\n' "$first_reason"
+          fi
+        fi
         if [ "$audit_status" -ne 0 ]; then
           # Flattened to one line: this is read in a log and copied into a
           # pull request comment, and npm's output is several lines with the
@@ -565,12 +769,54 @@ runs:
           # this text is npm's own output over versions a pull request cannot
           # choose, but the flattening is presented here as the control and
           # should actually be one.
-          audit_reason="$(printf '%s' "$audit_out" | tr '\n\r\t' '   ' | sed 's/  */ /g')"
+          audit_reason="attempted twice, $AUDIT_RETRY_DELAY_SECONDS seconds apart. $(printf '%s' "$audit_out" | tr '\n\r\t' '   ' | sed 's/  */ /g')"
           printf 'verification-failed=true\n' >> "$GITHUB_OUTPUT"
           printf 'verification-reason=%s\n' "$audit_reason" >> "$GITHUB_OUTPUT"
-          printf '::error::conductor: could not verify the gate packages against the registry, so no gate ran and nothing was checked. %s\n' "$audit_reason"
+          # The verdict for a run whose gates never ran: could-not-run, with
+          # the reason on the job summary. The gates step does not run after
+          # this step fails, so this is the only place either can be said.
+          # The reason is the flattened one above.
+          printf 'verdict=could-not-run\n' >> "$GITHUB_OUTPUT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf 'conductor verdict: could-not-run (%s)\n\n' "$audit_reason" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # WORDED AS WHAT FAILED, THEN WHAT TO DO. What failed: the npm
+          # signature audit (`npm audit signatures`) over the installed tree,
+          # which is the four gate packages and everything they depend on;
+          # npm's own output, appended last, is the reason. What to do: this
+          # step already retried once, so re-run the job once, and treat a
+          # repeat as real. Wording only: nothing here changes what fails or
+          # what exits.
+          printf '::error::conductor: could not verify the gate packages against the registry, so no gate ran and nothing was checked. The npm signature audit (npm audit signatures) of the installed gate packages and their dependencies failed, and the npm output at the end of this line is the reason. This step already retried once; re-run the job once, and treat a repeat as real. %s\n' "$audit_reason"
           exit "$audit_status"
         fi
+        # AFTER the signature audit has passed, and only then (audit finding
+        # F1, 2026-10-12). This line used to sit before the audit, on the
+        # reasoning that the gates step does not run when this step fails, so
+        # an early entry granted nothing. That was false: the render and post
+        # steps run if: always(), so they run after a failed install step, and
+        # the runner honours the file commands a step wrote before it failed.
+        # An early entry put the bins of a package that FAILED verification
+        # (a bin named node, gh or bash, linked even under --ignore-scripts)
+        # ahead of the system's own in the step that holds the job token.
+        #
+        # The 2026-09-22 reason for the old order no longer applies: no later
+        # step reaches the umbrella by name (CONDUCTOR_BIN is an absolute
+        # path), and the render step branches on verification-ok, not on
+        # whether a binary is reachable, so a failed audit is still reported
+        # as a refusal. See docs/design-notes.md, "Why a failed signature
+        # check must say so", and the 2026-10-13 design note under
+        # docs/superpowers/specs.
+        #
+        # The umbrella resolves each GATE by NAME, which is the reason the
+        # prefix goes on PATH at all. Conductor itself is invoked by absolute
+        # path, so this line is not what makes the umbrella reachable.
+        #
+        # THE LAYOUT ASSUMED HERE IS THE LINUX AND MACOS ONE, where a global
+        # install puts its shims in <prefix>/bin. On Windows npm puts them in
+        # the prefix directory itself, so this line would put an empty
+        # directory on PATH and every gate would then be reported missing.
+        printf '%s\n' "$npm_config_prefix/bin" >> "$GITHUB_PATH"
         # ACCEPT ONLY IF PROVABLY OK, not refuse if bad. The npm floor above
         # says why, and says it was learned the hard way: a refuse-if-bad
         # shape turns any unexpected failure into permission to proceed.
@@ -582,6 +828,240 @@ runs:
         # Keyed on a "did it fail" flag instead, all of those would leave the
         # comment step running an umbrella that was never verified at all.
         printf 'verification-ok=true\n' >> "$GITHUB_OUTPUT"
+
+    # FETCH THE TRUST BASE, IN ITS OWN STEP. It is one of exactly TWO steps
+    # whose env carries a token (the other is "Post the report", which holds
+    # GH_TOKEN and runs only the comment poster); neither runs conductor. This
+    # one runs only on a pull request (github.base_ref is empty on push,
+    # merge_group, schedule and workflow_dispatch, so no token reaches those
+    # runs), and the gates step and the render step downstream have no token in
+    # their environment at all: conductor, gitleaks, osv-scanner, dep-guard,
+    # vault-guard and intent-guard inherit none. Inside this step the token is
+    # copied to a non-exported variable and removed from the environment before
+    # any git call, so only the fetch subshell has it.
+    #
+    # WHAT IT DOES. Fetches the base branch, forced, from the explicit server
+    # URL into the private ref refs/conductor/trust-base, then publishes the
+    # FETCHED COMMIT ID (full hex) as the `sha` output, or, on the one shape
+    # the block before that output describes (issue 159), the id of the merge
+    # ref's first parent with the private ref moved to it. The gates step hands
+    # conductor that id, never a ref name: git resolves a name through DWIM
+    # rules that include refs/tags/<name>, so a pushed tag named origin/<base>
+    # or refs/conductor/trust-base would otherwise be taken for the ref, while a
+    # full object id is not subject to those rules. refs/remotes/origin/* is
+    # never written or deleted here.
+    #
+    # AUTH is github.token as an http extraheader in GIT_CONFIG_COUNT /
+    # GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, never on the command line, so the
+    # token is not in argv; the value is the one actions/checkout writes (basic
+    # auth, user x-access-token). The caller's own GIT_CONFIG_* entries are kept
+    # (ours are appended after them), and an empty entry first resets any
+    # extraheader checkout persisted for this server so two Authorization
+    # headers are not sent. The job needs permissions: contents: read.
+    #
+    # WHAT THE EXPLICIT URL DOES NOT DO. It does not make the fetch immune to
+    # url.insteadOf or any other repository git configuration: those, GITHUB_ENV,
+    # GITHUB_PATH and hooks are covered ONLY by the precondition
+    # that no code from the pull request ran earlier in the job. Replace refs and a graft file
+    # are ignored by this step's own reads (below), which narrows those two and
+    # does not lift the precondition.
+    #
+    # FAIL CLOSED. Any failure exits non-zero with a truthful message and
+    # publishes nothing, so the job stops before conductor is ever invoked with
+    # a stale or absent trust base. A stale private ref is removed first, and
+    # the removal is checked (a planted ref plus a .lock file makes both the
+    # fetch and the delete fail: that is a failure, not something to swallow).
+    # After a successful fetch the private ref must equal the fetched commit,
+    # and after a move it must equal the first parent; a mismatch or a failed
+    # move fails the step too.
+    - name: Fetch the trust base
+      id: fetch-base
+      if: ${{ github.base_ref != '' && inputs.trust-base == '' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITHUB_BASE_REF: ${{ github.base_ref }}
+        TRUST_BASE_TOKEN: ${{ github.token }}
+        GIT_TERMINAL_PROMPT: '0'
+        CONDUCTOR_EVENT_NAME: ${{ github.event_name }}
+        CONDUCTOR_RUN_SHA: ${{ github.sha }}
+        CONDUCTOR_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        # EVERY READ BELOW SEES THE COMMITS' OWN OBJECTS, the same as every git
+        # call the CLI makes (src/git.ts). The repoint decision reads trees and parents, and a
+        # replace ref or a graft would answer those for another commit. A shallow boundary is not a graft file.
+        # GIT_TEST_COMMIT_GRAPH turns the commit-graph file on over the -c pin
+        # below, so this step does not pass it to git.
+        unset GIT_TEST_COMMIT_GRAPH
+        export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null/conductor-no-grafts
+        # THE VARIABLE ALONE IS NOT ENOUGH. core.useReplaceRefs=true in any
+        # configuration git reads (the repository's, a global one, an entry in
+        # GIT_CONFIG_COUNT) turns replacement back on over it. The same key on
+        # the command line outranks all of those, so EVERY git call in this
+        # step goes through this function, with a commit-graph file (which
+        # also holds parents and trees no commit records) switched off too.
+        # The same two pins as src/git.ts#PINNED_GIT_CONFIG.
+        git() {
+          command git -c core.useReplaceRefs=false -c core.commitGraph=false "$@"
+        }
+        fail() {
+          printf '::error::conductor: %s\n' "$1"
+          exit 1
+        }
+
+        # THE TOKEN IS MOVED OUT OF THE ENVIRONMENT FIRST. The step-level env
+        # entry is exported to every process in this step, so every git call
+        # below (and any hook one triggers) would inherit it. It is copied into
+        # a plain, NON-EXPORTED shell variable and unset, and the variable is
+        # read only inside the fetch subshell, where it becomes the extraheader.
+        fetch_token="$TRUST_BASE_TOKEN"
+        unset TRUST_BASE_TOKEN
+
+        # Never leave a stale private ref standing, and never swallow the
+        # failure to remove one. A SYMBOLIC ref at this name counts, live or
+        # dangling: show-ref --verify says "no such ref" for a dangling one, and
+        # a forced fetch would then write THROUGH it into its target (for
+        # example refs/remotes/origin/main), while a plain delete of a live one
+        # deletes the target branch. So the symref is detected first and
+        # removed with --no-deref, which touches the name and nothing behind it.
+        if git symbolic-ref -q refs/conductor/trust-base >/dev/null 2>&1 \
+          || git show-ref --verify --quiet refs/conductor/trust-base; then
+          git update-ref --no-deref -d refs/conductor/trust-base >/dev/null 2>&1 || true
+          if git symbolic-ref -q refs/conductor/trust-base >/dev/null 2>&1 \
+            || git show-ref --verify --quiet refs/conductor/trust-base; then
+            fail "a refs/conductor/trust-base already exists in this checkout and could not be removed (a lock file or a permissions problem), so it cannot be trusted. Nothing was checked."
+          fi
+        fi
+
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || true)" = "true" ]; then
+          DEPTH_ARGS=(--depth=1)
+        else
+          DEPTH_ARGS=()
+        fi
+        SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+        AUTH_KEY="http.${SERVER_URL}/.extraheader"
+        BASE_COUNT="${GIT_CONFIG_COUNT:-0}"
+        case "$BASE_COUNT" in
+          ''|*[!0-9]*) BASE_COUNT=0 ;;
+        esac
+        # Exported inside a subshell with computed names (the names depend on
+        # how many entries the caller already set): the header is in git's
+        # ENVIRONMENT only, never in any argv (not even env(1)'s), and nothing
+        # exported here outlives the subshell.
+        fetch_ok=1
+        (
+          AUTH_VALUE="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$fetch_token" | base64 | tr -d '\n')"
+          export "GIT_CONFIG_COUNT=$((BASE_COUNT + 2))"
+          export "GIT_CONFIG_KEY_${BASE_COUNT}=${AUTH_KEY}"
+          export "GIT_CONFIG_VALUE_${BASE_COUNT}="
+          export "GIT_CONFIG_KEY_$((BASE_COUNT + 1))=${AUTH_KEY}"
+          export "GIT_CONFIG_VALUE_$((BASE_COUNT + 1))=${AUTH_VALUE}"
+          git fetch ${DEPTH_ARGS[@]+"${DEPTH_ARGS[@]}"} "$SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "+refs/heads/$GITHUB_BASE_REF:refs/conductor/trust-base" >/dev/null 2>&1
+        ) || fetch_ok=0
+        if [ "$fetch_ok" -ne 1 ]; then
+          git update-ref --no-deref -d refs/conductor/trust-base >/dev/null 2>&1 || true
+          fail "the base branch ${GITHUB_BASE_REF} could not be fetched into refs/conductor/trust-base, so there is no trust base, no gate was run and nothing was checked. Fix: give this job permissions: contents: read so github.token can read this repository. A network failure or a base branch that no longer exists gives the same result, so if the permission is already there, check the base branch and re-run."
+        fi
+
+        # The fetched commit, as a full object id, read from the ref the
+        # fetch wrote with show-ref (the exact ref, not a name resolution) and
+        # checked against FETCH_HEAD: a mismatch means something else wrote
+        # the ref.
+        ref_sha="$(git show-ref --verify --hash refs/conductor/trust-base 2>/dev/null || true)"
+        fetch_head_sha="$(git rev-parse --verify --quiet --end-of-options 'FETCH_HEAD^{commit}' 2>/dev/null || true)"
+        sha_shape='^[0-9a-f]{40}([0-9a-f]{24})?$'
+        if ! [[ "$ref_sha" =~ $sha_shape ]] || [ "$ref_sha" != "$fetch_head_sha" ]; then
+          git update-ref --no-deref -d refs/conductor/trust-base >/dev/null 2>&1 || true
+          fail "refs/conductor/trust-base does not name the commit that was just fetched (ref: '${ref_sha}', fetched: '${fetch_head_sha}'), so something else wrote it. Nothing was checked."
+        fi
+
+        # THE BASE BRANCH MOVED TO THIS MERGE REF'S OWN TREE (issue 159). The
+        # fetched tip then carries HEAD's exact tree, which the CLI refuses
+        # because the policy would come from the tree being judged, and every
+        # gate is could-not-run. GitHub built this merge ref from a base commit,
+        # its first parent, and the gates can run against that commit, with
+        # the commits between that base and the pull request's head still in
+        # range for the history gate.
+        #
+        # EQUAL TREES PROVE NOTHING ABOUT A MERGE, so no gate is skipped on their
+        # account and the notice never claims one. Every fact below must hold; one that
+        # cannot be read counts as not holding, and then nothing here changes
+        # and the CLI's refusal stands.
+        #
+        # HEAD MUST BE github.sha. That is what limits this to the merge commit
+        # GitHub built: a workflow can check out something else, whose parents
+        # its author chose, and every other fact here could then be arranged.
+        # The second-parent comparison is a cross-check and not that limit.
+        #
+        # THE CONTROL FILES MUST AGREE, with mode and type, because the gates
+        # read them from the trust base: a first parent older than the tip must
+        # not hand a run older rules than the tip holds. --full-tree because the
+        # CLI reads them at the top level, not under working-directory. A file a
+        # policy names by a custom path is not in this list (docs/INVARIANTS.md).
+        control_files=(
+          .guardrails.yaml
+          .gitleaks.toml
+          .gitleaksignore
+          osv-scanner.toml
+          .dep-guard.json
+          .dep-guard.local.json
+          .dep-guard.baseline.json
+          .vault-guard.json
+          .vault-guard.local.json
+          .vault-guard.baseline.json
+          .gitattributes
+          .intent-guard/intent-contract.yaml
+          .intent-guard/config.yaml
+          .conductor/intent-contract.yaml
+          .conductor/config.yaml
+        )
+        first_parent=''
+        first_parent_can_judge() {
+          local head head_tree tip_tree parents control_file at_parent at_tip
+          local -a parent_ids
+          [ "${CONDUCTOR_EVENT_NAME:-}" = "pull_request" ] || return 1
+          head="$(git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || return 1
+          [[ "$head" =~ $sha_shape ]] || return 1
+          [ "$head" = "${CONDUCTOR_RUN_SHA:-}" ] || return 1
+          [ "$head" != "$ref_sha" ] || return 1
+          head_tree="$(git rev-parse --verify --quiet 'HEAD^{tree}' 2>/dev/null)" || return 1
+          tip_tree="$(git rev-parse --verify --quiet "${ref_sha}^{tree}" 2>/dev/null)" || return 1
+          [[ "$head_tree" =~ $sha_shape ]] || return 1
+          [ "$head_tree" = "$tip_tree" ] || return 1
+          parents="$(git rev-list --parents -n 1 HEAD -- 2>/dev/null)" || return 1
+          read -r -a parent_ids <<< "$parents" || return 1
+          [ "${#parent_ids[@]}" -eq 3 ] || return 1
+          [[ "${parent_ids[1]}" =~ $sha_shape ]] || return 1
+          [ "${parent_ids[1]}" != "$ref_sha" ] || return 1
+          [ "${parent_ids[2]}" = "${CONDUCTOR_PR_HEAD_SHA:-}" ] || return 1
+          git merge-base --is-ancestor "${parent_ids[1]}" "$ref_sha" >/dev/null 2>&1 || return 1
+          for control_file in "${control_files[@]}"; do
+            at_parent="$(git ls-tree --full-tree "${parent_ids[1]}" -- "$control_file" 2>/dev/null)" || return 1
+            at_tip="$(git ls-tree --full-tree "$ref_sha" -- "$control_file" 2>/dev/null)" || return 1
+            [ "$at_parent" = "$at_tip" ] || return 1
+          done
+          first_parent="${parent_ids[1]}"
+        }
+
+        published_sha="$ref_sha"
+        if first_parent_can_judge; then
+          if ! git update-ref --no-deref refs/conductor/trust-base "$first_parent" >/dev/null 2>&1; then
+            git update-ref --no-deref -d refs/conductor/trust-base >/dev/null 2>&1 || true
+            fail "refs/conductor/trust-base could not be moved to ${first_parent}, the commit this run's merge ref was built from (a lock file or a permissions problem), so there is no trust base. Nothing was checked."
+          fi
+          repointed_sha="$(git show-ref --verify --hash refs/conductor/trust-base 2>/dev/null || true)"
+          if [ "$repointed_sha" != "$first_parent" ]; then
+            git update-ref --no-deref -d refs/conductor/trust-base >/dev/null 2>&1 || true
+            fail "refs/conductor/trust-base does not name ${first_parent} after it was moved there (ref: '${repointed_sha}'), so something else wrote it. Nothing was checked."
+          fi
+          published_sha="$first_parent"
+          # For the report only: the CLI prints it and decides nothing from it.
+          printf 'base-tip=%s\n' "$ref_sha" >> "$GITHUB_OUTPUT"
+          printf '::notice::conductor: the base branch moved past the merge ref this run is on, to %s, which has the same tree. This run is judged against %s, the commit the merge ref was built from.\n' "$ref_sha" "$first_parent"
+        fi
+        printf 'sha=%s\n' "$published_sha" >> "$GITHUB_OUTPUT"
 
     - name: Run the gates
       id: gates
@@ -606,19 +1086,62 @@ runs:
         GITHUB_EVENT_PATH: ${{ github.event_path }}
         GITHUB_BASE_REF: ${{ github.base_ref }}
         GITHUB_HEAD_REF: ${{ github.head_ref }}
+        # The event and the repository's default branch, for one decision
+        # below: whether this run may report a first policy as a proposal
+        # (--adoption-proposal, issue 101). Both come from the event context,
+        # which the base repository and GitHub write; neither is an input, so
+        # nothing a workflow or a pull request sets can widen that decision.
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         BASE_REF: ${{ inputs.base-ref }}
-        # The base-ref fetch below runs non-interactively; without this a
-        # misconfigured runner could stall on a git credential prompt instead
-        # of failing fast. There is no timeout wrapper (no portable one on the
-        # bash runners), so this is the guard against the one hang path.
+        # Git never stalls on a credential prompt in this step (the gates
+        # shell out to git); it fails fast instead.
         GIT_TERMINAL_PROMPT: '0'
         TRUST_BASE: ${{ inputs.trust-base }}
+        # The full commit id of the base branch, published by the "Fetch the
+        # trust base" step. THIS STEP HAS NO TOKEN IN ITS ENVIRONMENT, on any
+        # event. Exactly two steps in this action hold a token: that fetch
+        # step (github.token, to read the base branch) and the "Post the
+        # report" step (GH_TOKEN, to write the comment); neither one runs
+        # conductor.
+        TRUST_BASE_SHA: ${{ steps.fetch-base.outputs.sha }}
+        # The base branch's tip, set only when the fetch step moved the trust
+        # base past it. Display only: the report says the base moved, and
+        # nothing in conductor reads this for a decision. TRUST_BASE_SHA and the
+        # private ref stay the authority.
+        CONDUCTOR_BASE_TIP: ${{ steps.fetch-base.outputs.base-tip }}
         SPEC: ${{ inputs.spec }}
         STAGE: ${{ inputs.stage }}
         OUTPUT: ${{ inputs.output }}
         WORKDIR: ${{ inputs.working-directory }}
+        ADVISORY: ${{ inputs.advisory }}
+        PREVIEW: ${{ inputs.preview }}
+        # The versions this action pinned for the three gates. Since 0.13.0 a
+        # resolved gate reporting another version (a node_modules/.bin
+        # devDependency, PATH, a policy command), or none, is could-not-run
+        # (exit 2); resolution is unchanged. One direction only: these add a
+        # could-not-run and never clear a gate, so a wrong value fails closed.
+        CONDUCTOR_EXPECTED_DEP_GUARD_VERSION: ${{ inputs.dep-guard-version }}
+        CONDUCTOR_EXPECTED_VAULT_GUARD_VERSION: ${{ inputs.vault-guard-version }}
+        CONDUCTOR_EXPECTED_INTENT_GUARD_VERSION: ${{ inputs.intent-guard-version }}
+        # Where the text report of the same run goes, under the runner temp:
+        # outside the workspace, so the tree being judged can neither
+        # pre-place nor read it.
+        TEXT_REPORT: ${{ runner.temp }}/conductor-text-report.txt
+        # THE SUMMARY AT THE TOP OF THE STEP SUMMARY is rendered by
+        # scripts/step-summary.mjs, the same code (scripts/lib/summary.mjs)
+        # the pull request comment's summary is rendered by. It runs by the
+        # absolute node path the first step resolved before anything was
+        # installed, from this action's own tree, never the checkout's. Unset
+        # (no node found), the step summary is what it was before.
+        NODE_BIN: ${{ steps.tools.outputs.node }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -eu
+        # Inherited by conductor and every gate it spawns. A gate reads its own
+        # control files from the trust base with its own git calls, and those
+        # must see that commit's own objects, as the CLI's own calls do.
+        export GIT_NO_REPLACE_OBJECTS=1
 
         # The path the caller uploads, resolved from the WORKSPACE rather than
         # from working-directory, which is where this step runs but not where
@@ -638,6 +1161,68 @@ runs:
         # containing a bracket or a star is matched against the workspace,
         # handing the gate whatever happens to be checked out.
         ARGS=(run --stage "$STAGE" --format sarif --output "$OUTPUT")
+        # 1 once --trust-base is added to ARGS below, on either branch. The
+        # step summary reads it: a run handed a trust base whose report
+        # names no control-change lines says so rather than show nothing.
+        trust_base_passed=0
+
+        # ONE RUN, TWO OUTPUTS (issue #85). The same run that writes the SARIF
+        # log and sets this step's exit code also writes the text report, with
+        # --text-report, into the runner temp. The verdict token below is read
+        # from THAT file, and the pull request comment step posts THAT file, so
+        # the token, the comment and the job's exit code are all one run's
+        # answer. Before this the comment came from a second run of the gates,
+        # which could disagree with the first whenever a gate's answer was time
+        # or network dependent.
+        #
+        # ONLY WHEN THE INSTALLED CONDUCTOR HAS THE FLAG, decided by asking the
+        # installed binary rather than by comparing version numbers. The
+        # conductor-version input installs whatever it says, and a version older
+        # than the one that added --text-report exits 2 on an unknown option:
+        # passing it blindly would turn every run pinned there into
+        # could-not-run. The backward-pin rule in the validate step does NOT
+        # cover this. It only guards pull_request events, and it compares
+        # against the TAG_CONDUCTOR constants, which move with a release; a
+        # push run may pin any older version, and a tag whose constants have
+        # not been raised past the flag's version would let one through on a
+        # pull request too. Asking the binary is right for both. An older
+        # conductor takes the fallback below: no --text-report, no token, and
+        # the comment step renders its report the way it always did, with a
+        # second run.
+        #
+        # The help request has to SUCCEED as well as mention the flag: one that
+        # exits non-zero means "cannot tell", and cannot tell takes the
+        # fallback, which is the behaviour this action had before the flag
+        # existed.
+        text_report_supported=0
+        preview_supported=0
+        adoption_proposal_supported=0
+        if conductor_help="$(env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u NODE_BIN -u ACTION_PATH "$CONDUCTOR_BIN" run --help 2>/dev/null)"; then
+          case "$conductor_help" in
+            *--text-report*) text_report_supported=1 ;;
+          esac
+          case "$conductor_help" in
+            *--preview*) preview_supported=1 ;;
+          esac
+          case "$conductor_help" in
+            *--adoption-proposal*) adoption_proposal_supported=1 ;;
+          esac
+        fi
+        if [ "$text_report_supported" -eq 1 ]; then
+          # Removed first, so that a run that dies before writing one cannot
+          # leave a previous invocation's report (the same runner temp serves a
+          # second use of this action in one job) to be read as this one's.
+          rm -f "$TEXT_REPORT"
+          printf 'text-report=%s\n' "$TEXT_REPORT" >> "$GITHUB_OUTPUT"
+          # --verbose and --compact-on-refusal are the two the comment has
+          # always asked for: a clean run still gets the full report and its
+          # token line, and a refused trust base gets the short body. Both are
+          # text-only flags, so the SARIF log is untouched.
+          ARGS+=(--verbose --compact-on-refusal --text-report "$TEXT_REPORT")
+        else
+          printf 'report-fallback=true\n' >> "$GITHUB_OUTPUT"
+        fi
+
         # Only when the base-ref input actually named one. Left empty, the
         # umbrella reads GITHUB_BASE_REF itself and treats an empty value as
         # "not a pull request", which is what a push build wants; passing
@@ -648,7 +1233,7 @@ runs:
         # PULL-REQUEST MODE. On a pull_request event the rules come from the
         # base branch, so the pull request cannot change what it is judged by.
         #
-        # origin/$GITHUB_BASE_REF, and never a SHA. github.sha on a
+        # The BASE BRANCH's commit, and never github.sha. github.sha on a
         # pull_request event is the MERGE commit, which is HEAD, and
         # github.event.pull_request.head.sha is a different commit carrying
         # HEAD's tree whenever the base has not moved; either one puts the
@@ -659,87 +1244,881 @@ runs:
         # GITHUB_BASE_REF is a BRANCH NAME and Actions defines it EMPTY
         # outside a pull request, so an empty value has to mean "not a pull
         # request": passing --trust-base unconditionally would hand every push
-        # build the literal ref "origin/" and fail it closed.
+        # build an empty trust base and fail it closed.
         # No opt-out value, on purpose. Base-ref judging is the floor rather
         # than a knob, and on a pull_request event the workflow file runs from
         # the pull request's own ref: a value here that switched the mode off
         # would be settable by the very pull request the mode exists to judge.
         if [ -n "$TRUST_BASE" ]; then
           ARGS+=(--trust-base "$TRUST_BASE")
+          trust_base_passed=1
         elif [ -n "${GITHUB_BASE_REF:-}" ]; then
-          # A SHALLOW, ONE-COMMIT FETCH OF JUST THE BASE BRANCH, so a
-          # shallow-checkout consumer does not get a spurious trust-base miss.
+          # THE BASE COMMIT COMES FROM THE "Fetch the trust base" STEP, which
+          # holds a token that no conductor-running step holds, and it is passed as a FULL
+          # COMMIT ID, never as a ref name. git resolves a name through DWIM
+          # rules that include refs/tags/<name>: a pushed tag named
+          # origin/<base>, or refs/conductor/trust-base, would stand in for
+          # the ref. A 40- or 64-hex object id is not subject to those rules.
+          # No fetch happens here and this step's environment carries no
+          # token, so conductor and every gate it spawns inherit none.
           #
-          # THE HOLE THIS CLOSES. The default actions/checkout fetches
-          # depth: 1 -- the head commit alone -- so on that default,
-          # origin/$GITHUB_BASE_REF is not in the checkout at all and
-          # conductor's own git rev-parse / git show reads refuse it as a
-          # ref that does not resolve. That is the correct fail-closed
-          # answer to a ref that is genuinely unreachable, but to a consumer
-          # who never asked for the base branch it reads as "conductor is
-          # broken" rather than "the checkout does not carry it". One real
-          # consumer team hit exactly this and worked around it by adding
-          # their own fetch step; this closes the gap here instead, so every
-          # consumer does not have to discover the same workaround.
-          #
-          # GUARDED SO IT IS A NO-OP WHEN THE REF ALREADY RESOLVES: a
-          # consumer whose checkout already carries the base ref (a deeper
-          # fetch-depth, or a previous step that fetched it) pays nothing
-          # extra, and this never fetches more than once regardless of how
-          # many gates run.
-          #
-          # DEPTH 1 IS DELIBERATE AND IS NOT THE SAME FETCH THE INTENT GATE
-          # MAY WANT. conductor's own reads of a trust base (git show
-          # <ref>:./.guardrails.yaml, git rev-parse <ref>) never walk
-          # history: they read the one commit's tree, so its tip is enough.
-          # intent-guard's own change-set diff can need the merge base
-          # instead, which a depth-1 fetch of the branch tip does not carry
-          # once the branch has moved since the pull request forked from it;
-          # a consumer whose intent gate needs that still wants
-          # fetch-depth: 0 on their own checkout step. This fetch exists only
-          # to unblock conductor's OWN policy read, not to substitute for
-          # full history.
-          #
-          # NEVER HARD-FAILS. Both branches below are guarded by `if`, which
-          # `set -eu` does not trip on: a fetch that cannot succeed (no
-          # credentials persisted from checkout, no network reachable to
-          # origin, a fork pull_request's read-only token, or any other
-          # reason) is reported as a clear warning naming the exact command
-          # to add, and the run continues into conductor's own trust-base
-          # handling, which already fails closed with its own explanation.
-          # THE REFSPEC IS DELIBERATE, not just the ref name. `git fetch
-          # origin <ref>` alone only updates FETCH_HEAD -- it never creates
-          # or moves refs/remotes/origin/<ref> unless the remote's configured
-          # fetch refspec already covers that branch, which a single-branch
-          # shallow checkout's does not. Handing conductor
-          # --trust-base "origin/$GITHUB_BASE_REF" after a fetch that only
-          # touched FETCH_HEAD leaves the exact same unresolvable ref this
-          # step exists to fix. The explicit src:dst refspec is what actually
-          # creates the remote-tracking ref conductor is about to be asked
-          # to read.
-          if ! git rev-parse --verify --quiet "origin/$GITHUB_BASE_REF" >/dev/null 2>&1; then
-            if ! git fetch --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF" >/dev/null 2>&1; then
-              printf '::warning::conductor: origin/%s is not in this checkout and could not be fetched. Add a step before this action that runs: git fetch --depth=1 origin %s:refs/remotes/origin/%s\n' \
-                "$GITHUB_BASE_REF" "$GITHUB_BASE_REF" "$GITHUB_BASE_REF"
-            fi
+          # An empty id on a pull request means the fetch step did not run or
+          # did not publish one. Refusing here (exit 2) is the fail-closed
+          # answer: conductor is never invoked with an absent trust base.
+          if [ -z "${TRUST_BASE_SHA:-}" ]; then
+            echo "conductor: this is a pull request but the trust base commit was not fetched (the 'Fetch the trust base' step did not run or failed), so no gate was run and nothing was checked." >&2
+            exit 2
           fi
-          ARGS+=(--trust-base "origin/$GITHUB_BASE_REF")
+          ARGS+=(--trust-base "$TRUST_BASE_SHA")
+          trust_base_passed=1
+          # THE ADOPTION PROPOSAL (issue 101): on a base with no policy, a
+          # pull request that adds one is reported as a proposal, exit 0,
+          # instead of refused. That is a run which enforces nothing and
+          # still passes, so the flag is passed in THIS BRANCH ONLY, where
+          # the trust base is the commit the fetch step published, and only
+          # when all of these hold:
+          #
+          #  - the event is pull_request or pull_request_target. A merge
+          #    queue run (merge_group) never gets it: the queue is where a
+          #    required check is finally enforced, and a proposal there would
+          #    be a green check on the merge itself. Nor does any other event
+          #    whose workflow happens to set GITHUB_BASE_REF.
+          #  - the pull request targets the repository's DEFAULT BRANCH, and
+          #    that name is known. On any other branch a missing policy may
+          #    be a gap (a release branch cut before the policy existed, a
+          #    branch somebody made to have no policy), never a first
+          #    adoption. The names are compared as text, quoted, so neither
+          #    is a pattern.
+          #  - the installed conductor lists the flag in the same successful
+          #    help request as above. An older one exits 2 on an unknown
+          #    option, and without the flag it refuses such a pull request,
+          #    which is what it always did.
+          #
+          # Never with an explicit trust-base input (the branch above), which
+          # names a ref this step did not fetch. conductor makes the rest of
+          # the decision itself and refuses unless every one of its own
+          # conditions holds (src/adoption-proposal.ts); on a base that has a
+          # policy the flag changes nothing.
+          if [ "$adoption_proposal_supported" -eq 1 ] \
+            && { [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME:-}" = "pull_request_target" ]; } \
+            && [ -n "${DEFAULT_BRANCH:-}" ] \
+            && [ "$GITHUB_BASE_REF" = "$DEFAULT_BRANCH" ]; then
+            ARGS+=(--adoption-proposal)
+            # Published so the render step's fallback run passes the flag
+            # exactly when this run did, and never decides it a second time.
+            printf 'adoption-proposal=true\n' >> "$GITHUB_OUTPUT"
+          fi
         fi
         if [ -n "$SPEC" ]; then
           ARGS+=(--spec "$SPEC")
         fi
+        # ADVISORY MEANS A FINDING DOES NOT BLOCK, NEVER THAT THIS STEP
+        # CANNOT FAIL. --advisory maps the umbrella's own exit 1 to exit 0;
+        # exit 2, an enabled gate that could not run, is untouched by the
+        # flag and still fails this step. That asymmetry is the whole fix for
+        # issue #36, where a crashed `npm audit signatures` read as nothing
+        # wrong for two days because the job carried `continue-on-error` on
+        # every step instead of a flag that only ever touches a FINDING's
+        # verdict.
+        #
+        # "${ADVISORY:-}" rather than "$ADVISORY": this step's own env mapping
+        # above always declares the variable, from an input that defaults to
+        # 'false', but the harness in tests/action.test.ts that drives this
+        # script directly does not have to set every env var this step reads,
+        # and `set -eu` would otherwise abort on the first one it left out.
+        if [ "${ADVISORY:-}" = "true" ]; then
+          ARGS+=(--advisory)
+        fi
+        # THE PREVIEW UNDER THE PROPOSED RULES, which decides nothing: it is
+        # printed after the verdict line and never changes the exit status.
+        # Only for exactly "true", and only when the same successful help
+        # request that was asked about --text-report above also lists
+        # --preview: a conductor older than the flag exits 2 on an unknown
+        # option. The render step below never passes it, for the same reason:
+        # its fallback conductor predates --text-report, so it predates this.
+        if [ "${PREVIEW:-}" = "true" ] && [ "$preview_supported" -eq 1 ]; then
+          ARGS+=(--preview)
+        fi
+        # THE COMMIT THIS RUN JUDGES, read before conductor runs: the checkout's
+        # HEAD, and its second parent when HEAD is a merge commit (GitHub's
+        # merge of a pull request's head into its base). On a pull_request
+        # event whose checkout is the merge ref with no readable second parent
+        # (a shallow clone), the commit that ref names in the checkout's own
+        # refs, so the summary can say HEAD is that merge without naming a
+        # head it cannot see. All from git, never from the event. Display
+        # only: the summary's one line about which commit was judged, here
+        # and on the pull request comment (published below for the post
+        # step). Nothing reads them for a decision, and a value that is not a
+        # full commit id is dropped (checked below, in the C locale).
+        judged_commit_raw="$(git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true)"
+        judged_merge_of_raw="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' 2>/dev/null || true)"
+        judged_pr_merge_raw=""
+        if [ -z "$judged_merge_of_raw" ] && [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [[ "${GITHUB_REF:-}" =~ ^refs/pull/[0-9]+/merge$ ]]; then
+          judged_pr_merge_raw="$(git rev-parse --verify --quiet "refs/remotes/${GITHUB_REF#refs/}^{commit}" 2>/dev/null || true)"
+        fi
+
         # Off PATH, which the install step put the runner temp on. Never
         # node_modules/.bin/conductor: that is the head's own install, chosen
         # by the head's own lockfile, and running it would let a pull request
         # choose the program that judges it.
-        "$CONDUCTOR_BIN" "${ARGS[@]}"
+        #
+        # CAPTURED, then re-raised at the very end. The verdict summary and
+        # output below have to be written whatever conductor said, and under
+        # set -e a non-zero here would end the step before they were. This
+        # step's exit status is conductor's own, in every state, and nothing
+        # after this line may change it.
+        #
+        # Run with the OIDC request variables REMOVED. A caller whose job
+        # grants id-token: write has the runner expose
+        # ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN to
+        # every step, and conductor and the gates it spawns have no use for
+        # them. (Whatever else the caller put in the job's own env is theirs:
+        # a job-level GH_TOKEN or GITHUB_TOKEN that the calling workflow sets
+        # is inherited by every step and is not stripped.) NODE_BIN and
+        # ACTION_PATH, which this step's env sets for the summary script
+        # below, are removed too: they are this Action's, not conductor's or
+        # a gate's.
+        status=0
+        env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u NODE_BIN -u ACTION_PATH \
+          "$CONDUCTOR_BIN" "${ARGS[@]}" || status=$?
+
+        # NOTHING BELOW MAY FAIL THE STEP. errexit is off from here: a summary
+        # or output write that fails must not turn conductor's exit 0 into a
+        # failure, and the `exit "$status"` at the bottom is the only exit.
+        set +e
+        # THE C LOCALE FOR EVERYTHING BELOW, set after conductor and the gates
+        # have run so that they keep the runner's own. The checks below say
+        # "a digit", "a version character" and "printable ASCII" with bracket
+        # ranges ([0-9], [0-9A-Za-z.+-], [ -~]) and cap lengths with ${#var},
+        # and what a range holds and what a length counts are the locale's
+        # decision: under a UTF-8 locale the bash that macOS ships (3.2)
+        # takes an accented Latin letter into a glob range such as [A-Za-z]
+        # and counts ${#var} in characters, not bytes, and how a regex range
+        # treats such a letter varies by build. In the C locale a range is
+        # its bytes and nothing else, and a length is a count of bytes.
+        LC_ALL=C
+        commit_shape='^([0-9a-f]{40}|[0-9a-f]{64})$'
+        judged_commit=""
+        judged_merge_of=""
+        if [[ "$judged_commit_raw" =~ $commit_shape ]]; then
+          judged_commit="$judged_commit_raw"
+          if [[ "$judged_merge_of_raw" =~ $commit_shape ]]; then
+            judged_merge_of="$judged_merge_of_raw"
+          fi
+        fi
+        if [ -n "$judged_commit" ]; then
+          printf 'judged-commit=%s\n' "$judged_commit" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "$judged_merge_of" ]; then
+          printf 'judged-merge-of=%s\n' "$judged_merge_of" >> "$GITHUB_OUTPUT"
+        fi
+        judged_shallow_merge=""
+        if [ -n "$judged_commit" ] && [ -z "$judged_merge_of" ] && [ "$judged_pr_merge_raw" = "$judged_commit" ]; then
+          judged_shallow_merge="true"
+          printf 'judged-shallow-merge=true\n' >> "$GITHUB_OUTPUT"
+        fi
+        if [ "$text_report_supported" -eq 1 ]; then
+          # The token line is the SECOND line of the report conductor wrote,
+          # read from the file and from no other source, and taken as data:
+          # it is flattened to one line (CR, LF and tab to a space, the same
+          # tr idiom the install step uses) before it goes anywhere near
+          # GITHUB_OUTPUT or the summary, so nothing in it can start a second
+          # line, whether a workflow command or another output. The report
+          # can carry text from the scanned repository, which is why line 2
+          # specifically is read rather than the first line that looks like a
+          # token: a finding's own text could contain one.
+          verdict_token=""
+          if [ -f "$TEXT_REPORT" ]; then
+            token_line="$(sed -n '2p' "$TEXT_REPORT")"
+            case "$token_line" in
+              'verdict-token: '*) verdict_token="${token_line#verdict-token: }" ;;
+            esac
+          fi
+          verdict_token="$(printf '%s' "$verdict_token" | tr '\n\r\t' '   ' | sed 's/  */ /g')"
+          # VALIDATED, against the closed set AND against the exit status, and
+          # only a token that passes both is published. The report is a file
+          # this step did not write; the exit status is the one thing here
+          # that is conductor's own. So a token is accepted only as one of
+          # these pairs: status 0 with pass, nothing-checked, advisory-blocked
+          # (N) or unenforced-findings (N); status 1 with blocked (N); status 2 with
+          # could-not-run. Anything else (no readable token, a token outside
+          # the set, a stale or partial report, a clean report beside a
+          # failed run) is replaced: could-not-run when the status is
+          # non-zero, unknown when it is 0, which is a word the closed set
+          # does not have and is deliberately not a pass. When the token had
+          # to be replaced the report is deleted too, so the comment step
+          # takes its "did not produce a report" branch rather than post a
+          # report that contradicts the verdict published beside it.
+          #
+          # THE TWO PROPOSAL TOKENS (issue 101), proposal (N) and
+          # proposal-nothing-checked, pair with status 0 and with nothing
+          # else: a proposal token beside status 1 or 2 is replaced by
+          # could-not-run like any other mismatch. And a proposal token is
+          # accepted only when line 3 of the same report is the fixed proposal
+          # line, carrying the same N: the token says "exit 0 and nothing was
+          # enforced", and it is never published without the sentence that
+          # says so directly under it.
+          token_shape='^(pass|nothing-checked|could-not-run|proposal-nothing-checked|(advisory-blocked|unenforced-findings|blocked|proposal) \([0-9]+\))$'
+          proposal_line_shape='^proposal: no \.guardrails\.yaml on the base branch, so nothing here was enforced; ([0-9]+) would block once this policy is on the base branch$'
+          token_valid=0
+          if [[ "$verdict_token" =~ $token_shape ]]; then
+            case "$status:${verdict_token%% (*}" in
+              0:pass|0:nothing-checked|0:advisory-blocked|0:unenforced-findings|1:blocked|2:could-not-run)
+                token_valid=1
+                ;;
+              0:proposal|0:proposal-nothing-checked)
+                proposal_line="$(sed -n '3p' "$TEXT_REPORT")"
+                if [ "${#proposal_line}" -le 200 ] && [[ "$proposal_line" =~ $proposal_line_shape ]]; then
+                  if [ "$verdict_token" = "proposal-nothing-checked" ] || [ "$verdict_token" = "proposal (${BASH_REMATCH[1]})" ]; then
+                    token_valid=1
+                  fi
+                fi
+                ;;
+            esac
+          fi
+          if [ "$token_valid" -ne 1 ]; then
+            if [ "$status" -ne 0 ]; then
+              verdict_token="could-not-run"
+            else
+              verdict_token="unknown"
+            fi
+            rm -f "$TEXT_REPORT"
+          fi
+          printf 'verdict=%s\n' "$verdict_token" >> "$GITHUB_OUTPUT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            # THE SUMMARY ABOVE EVERYTHING BELOW, which is unchanged. The
+            # script prints the one line saying no summary was built when the
+            # report does not add up, and nothing when the report has no head
+            # block or is not there (a token that failed the check above
+            # deleted it). Its output is appended only when it exits 0 in time; it is never handed the report's bytes, only the
+            # path, and nothing it does can change this step's exit status.
+            if [ -n "${NODE_BIN:-}" ] && [ -n "${ACTION_PATH:-}" ]; then
+              summary_args=(--report "$TEXT_REPORT")
+              if [ -n "$judged_commit" ]; then
+                summary_args+=(--commit "$judged_commit")
+              fi
+              if [ -n "$judged_merge_of" ]; then
+                summary_args+=(--merge-of "$judged_merge_of")
+              fi
+              if [ -n "$judged_shallow_merge" ]; then
+                summary_args+=(--shallow-merge)
+              fi
+              # A TIME LIMIT, so a summary script that hangs cannot hold the
+              # step: 30 seconds. The script's output goes to a file under
+              # RUNNER_TEMP, never through a pipe, so a child it leaves behind
+              # holding that output open cannot hold the step either; the
+              # file is read once the limit is over. GNU coreutils timeout
+              # (or gtimeout) where the runner has one; any other program
+              # named timeout (the Windows one, which only waits) is not
+              # used. Otherwise the script runs in the background with a
+              # watcher that kills it at 30 seconds, and the watcher kills
+              # its own sleep when it is stopped, so nothing it started
+              # outlives the step. On a timeout, as on any failure, only the
+              # one line below is written.
+              summary_ok=0
+              summary_text=""
+              summary_out="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/conductor-summary.XXXXXX" 2>/dev/null)" || summary_out=""
+              if [ -n "$summary_out" ]; then
+                summary_timeout=""
+                if timeout --version 2>/dev/null | grep -q coreutils; then
+                  summary_timeout=timeout
+                elif gtimeout --version 2>/dev/null | grep -q coreutils; then
+                  summary_timeout=gtimeout
+                fi
+                if [ -n "$summary_timeout" ]; then
+                  "$summary_timeout" -k 5 30 env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$NODE_BIN" "$ACTION_PATH/scripts/step-summary.mjs" "${summary_args[@]}" >"$summary_out" 2>/dev/null </dev/null && summary_ok=1
+                else
+                  env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$NODE_BIN" "$ACTION_PATH/scripts/step-summary.mjs" "${summary_args[@]}" >"$summary_out" 2>/dev/null </dev/null &
+                  summary_pid=$!
+                  (
+                    summary_sleep=""
+                    trap 'if [ -n "$summary_sleep" ]; then kill "$summary_sleep" 2>/dev/null; fi; exit 0' TERM
+                    sleep 30 &
+                    summary_sleep=$!
+                    wait "$summary_sleep"
+                    kill -9 "$summary_pid" 2>/dev/null
+                  ) >/dev/null 2>&1 </dev/null &
+                  summary_watch=$!
+                  wait "$summary_pid" 2>/dev/null && summary_ok=1
+                  kill "$summary_watch" 2>/dev/null
+                  wait "$summary_watch" 2>/dev/null
+                fi
+                if [ "$summary_ok" -eq 1 ]; then
+                  summary_text="$(cat "$summary_out")"
+                fi
+                rm -f "$summary_out"
+              fi
+              if [ "$summary_ok" -eq 1 ]; then
+                # Nothing at all for a report with no head block.
+                if [ -n "$summary_text" ]; then
+                  printf '%s\n\n' "$summary_text" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              else
+                printf '%s\n\n' 'Summary not shown: the summary script did not run.' >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+            printf 'conductor verdict: %s\n\n' "$verdict_token" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$verdict_token" = "nothing-checked" ] || [ "$verdict_token" = "proposal-nothing-checked" ]; then
+              printf 'No gate checked anything (none ran, or every gate that ran had nothing to check), so this exit status 0 is not a clean result. Nothing was checked.\n\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # THE HEAD BLOCK of the report: from line 3 on, the run-level fixed
+            # lines and then one line per gate, read only when the token above
+            # was accepted. A line is copied ONLY when the whole of it is one
+            # of the closed shapes below, and the scan STOPS at the first line
+            # that is not, so it never reaches a gate section. The report can
+            # carry text from the scanned repository further down (a finding's
+            # message can be written to look like any of these lines), which
+            # is why the block is read by position and each line matched
+            # whole, never searched for.
+            #
+            # THE RUN-LEVEL SLOT, a closed set: the present-on-base line, the
+            # four intent-spec lines, the two trust-base lines, the "new in
+            # this pull request" count, and the proposal, no-policy and
+            # policy-removed lines (issue 101). They name no ref, branch, file or
+            # token. A pass with known advisories
+            # reported and not blocking must not read as spotless here, and
+            # neither may a pass whose intent spec was chosen weakly, or
+            # differently than before, or not at all. A later run-level line
+            # is added to run_level_shape and to runLevelLines in
+            # src/output-text.ts, and nowhere else. Once a per-gate line has
+            # been read the slot is closed: a run-level line under a gate line
+            # ends the scan.
+            #
+            # THE PER-GATE LINES (issue 105): ran, with the gate version, the
+            # exit code and the blocking count, or did not run, with the
+            # reason. Built only from conductor's own words (the five roles,
+            # the five products, the could-not-run reasons, the three stages),
+            # numbers, and a version of version characters, so a pull request
+            # cannot write one: it cannot make a gate that did not run read as
+            # one that ran. Bounded by a line count and a length check rather
+            # than large regex repeat counts. An exit code is at most three
+            # digits: a gate reads as ran only on an exit code its product
+            # lists as clean or blocked (0, 1, 3); any other status is
+            # could-not-run, and that line prints no exit code.
+            if [ "$token_valid" -eq 1 ] && [ -f "$TEXT_REPORT" ]; then
+              run_level_shape='^(present-on-base: [0-9]+ reported, not blocking|intent-spec: (none chosen, two or more specs matched the branch equally|none chosen, this branch chose a spec before conductor 0\.11\.0|a different spec chosen than before conductor 0\.11\.0, see the report|weak match, see the intent gate in the report)|trust-base: (refused|not given on a pull-request job), no rules were read and no gate ran|new in this pull request: [0-9]+ \(vulnerabilities gate; [0-9]+ already on the base\)|proposal: no \.guardrails\.yaml on the base branch, so nothing here was enforced; [0-9]+ would block once this policy is on the base branch|no-policy: this workflow checks nothing until \.guardrails\.yaml is on the base branch; run conductor init and merge it|policy-removed: this pull request deletes \.guardrails\.yaml; once merged, nothing is enforced on the base branch and every pull-request run is refused until a policy is back on it)$'
+              gate_version='[0-9A-Za-z.+-]{1,64}'
+              gate_reason='binary-missing|configured-command-missing|spawn-failed|gate-error|unparseable-output|preparation-failed|trust-base-unverified|gate-program-refused|gate-version-unsupported|report-missing|history-shallow|timed-out|lockfile-emptied|version-skew|version-unverified|lockfile-emptied-unverified|trust base refused'
+              gate_shape="^gate (dependencies|secrets|intent|secrets-history|vulnerabilities) \\((dep-guard|vault-guard|intent-guard|gitleaks|osv-scanner)( ($gate_version|version unknown))?\\): (ran, (exit [0-9]{1,3}|no exit code), [0-9]{1,6} blocking(, checked nothing)?(, not enforced)?|did not run \\(($gate_reason)\\)(, the action pinned $gate_version)?(, not enforced)?|skipped \\((deferred to stage (commit|push|ci)|no contract|spec waived|spec ambiguous|--gate did not name it|head tree equals the base tree)\\)|disabled \\(enabled: false\\))\$"
+              #
+              # THE NAMED FINDINGS (issue 144), under the per-gate lines: one
+              # count line in a closed shape, then one "finding: BLOCKING "
+              # line per blocking finding named, then an optional "and N more
+              # blocking". When nothing blocks the count line stands alone,
+              # without its colon, and ends the block. The finding lines are
+              # NOT a closed shape: a rule, a
+              # path, a package name and a message are text a pull request can
+              # choose. conductor escapes and caps every such field with one
+              # function (summaryField, src/escape.ts), and this step does not
+              # take that on trust: a finding line is copied only into a code
+              # fence, only when it starts with the fixed words, is printable
+              # ASCII and holds no backtick, and is otherwise replaced by a
+              # placeholder. At most 25 lines. The count line's heading is a
+              # closed set too; a later heading is added to findings_shape.
+              # The second heading is a proposal's: what would block, never
+              # what did.
+              findings_shape='^(findings|would block once the policy is on the base): [0-9]{1,7} \([0-9]{1,7} blocking\)(, the first [0-9]{1,3})?:$'
+              none_blocking_shape='^(findings|would block once the policy is on the base): [0-9]{1,7} \(0 blocking\)$'
+              finding_shape='^finding: BLOCKING [ -~]+$'
+              more_shape='^and [0-9]{1,7} more blocking$'
+              #
+              # THE POINTER LINE, directly under the named findings (audit
+              # 2026-12-08, M1; the next-step lines and the nothing-scanned
+              # lines, below, come under it): where in the report the
+              # control-change count line, its "proposed" lines and the
+              # verdict sentence are. The preview block, when there is one,
+              # is printed directly under the verdict sentence, so its header
+              # is two lines under that line. A closed shape: fixed words and
+              # line numbers of at most seven digits with no leading zero (a
+              # leading zero would be read as octal by the arithmetic below).
+              # At most one, and only the next-step lines and the
+              # nothing-scanned lines may follow it. It is how the block
+              # further down reads those lines WITHOUT searching the report
+              # for them.
+              line_number='[1-9][0-9]{0,6}'
+              control_pointer_shape="^control-changes: count at report line ($line_number); (0 proposed|($line_number) proposed, at report lines ($line_number) to ($line_number)); verdict at report line ($line_number)\$"
+              #
+              # THE NEXT-STEP LINES, under the pointer line (or, on a run with
+              # no pointer line, under the named findings), on a blocked run:
+              # one per gate that blocked, saying which gate, the two flags
+              # that, added to the same command, show its full report, and
+              # where the documentation says a reviewed finding is recorded.
+              # A closed shape: a role (written twice, and the two must be the
+              # same), a product, fixed words and ONE fixed address, a page of
+              # conductor's own repository. Written only on a run whose token
+              # is blocked or advisory-blocked, only for a gate whose own line
+              # above says it ran, enforced, and blocked (more than 0
+              # blocking, below a findings count line that names blocking
+              # findings, or a non-zero exit with 0 blocking), at most one
+              # per role and so at most five. They are the last lines of the
+              # head block but for the nothing-scanned lines (below), so an
+              # Action older than they are stops above them having read
+              # everything it knows. A next-step line is read only before any
+              # nothing-scanned line: one after them ends the scan.
+              #
+              # The summary does not copy the line: an Action user cannot add
+              # flags to the command this step ran. It writes its own line
+              # from the role and product the shape matched (closed sets) and
+              # fixed words, pointing at where the full report is (the pull
+              # request comment only on a pull request event), so every
+              # character is still conductor's own and it goes out as text,
+              # where the address is a link, not into a code fence.
+              gate_role='dependencies|secrets|intent|secrets-history|vulnerabilities'
+              next_step_docs='https://github.com/vaultcompasshq/conductor/blob/main/docs/adopter-runbook.md#record-reviewed-findings'
+              next_step_shape="^next-step: ($gate_role) \\((dep-guard|vault-guard|intent-guard|gitleaks|osv-scanner)\\) blocked\\. Full report: add --gate ($gate_role) --verbose to the same command\\. Where to record a reviewed finding: https://github\\.com/vaultcompasshq/conductor/blob/main/docs/adopter-runbook\\.md#record-reviewed-findings\$"
+              next_step_lines=()
+              next_step_roles=' '
+              # Where the full report is: the pull request comment only on
+              # the events the comment steps run on (and only when the
+              # pr-comment input is true, which this step cannot see), and
+              # the SARIF log on every event.
+              if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME:-}" = "pull_request_target" ]; then
+                next_step_where='the pull request comment when the pr-comment input is true, and the SARIF log this action wrote.'
+              else
+                next_step_where='the SARIF log this action wrote.'
+              fi
+              # 1 once a findings count line naming blocking findings was
+              # read: a next-step line for a gate whose line counts blocking
+              # findings is written only below one.
+              findings_blocking_read=0
+              #
+              # THE NOTHING-SCANNED LINES, the last of the head block: gates
+              # that ran clean on an empty staged set, or that reported 0
+              # files scanned (src/output-text.ts#nothingScannedLines). Fixed
+              # words and a count, at most two, read only directly after the
+              # next-step lines, or with none of those directly after the
+              # pointer line, or on a run with no pointer directly after the
+              # findings block (or the gate lines when there is none). They
+              # sit there, below everything an Action of 1.1.0 or earlier
+              # reads, because that Action stops at the first head-block line
+              # it does not know: anywhere higher would cost it the gate
+              # rows, the findings or the pointer. Believed only when the
+              # line under them is the report's count line, which conductor
+              # prints directly under the head block, so one placed anywhere
+              # else (between two gate rows, say) is never copied. Copied to
+              # the summary above the gate rows, with the run-level lines.
+              nothing_scanned_shape='^nothing-scanned: (nothing is staged, so [0-9]+ gate\(s\) run on the staged set had nothing to scan|[0-9]+ gate\(s\) reported 0 files scanned)$'
+              report_count_shape='^conductor run: [0-9]+ gate\(s\), [0-9]+ finding\(s\)$'
+              #
+              # THE NOT-COVERED LINE, directly UNDER the report's count line
+              # (src/output-text.ts#notCoveredLines): the ecosystems the
+              # vulnerabilities gate's verdict does not cover, each with why.
+              # It is not in the head block, because every head-block reader
+              # an Action has shipped stops at the first line it does not
+              # know: above the count line it cost an Action of 1.2.3 or
+              # earlier the gate rows, findings and next-step lines under it.
+              # Read at that ONE position: only when the scan below stopped
+              # at the count line, after gate lines, and only the line right
+              # under it. A closed shape (a role, a product, two closed sets
+              # of words), so a line a pull request wrote can never be it;
+              # copied into the gates fence, under the gate rows.
+              not_covered_reason='(no lockfile|unreadable lockfile|requirements not pinned)'
+              not_covered_item="(JavaScript|Python|Go|Rust|Ruby|PHP|Maven|Gradle|Swift|CocoaPods|Elixir|Dart|Deno) \\($not_covered_reason(, $not_covered_reason){0,2}\\)"
+              not_covered_shape="^not-covered: ($gate_role) \\((dep-guard|vault-guard|intent-guard|gitleaks|osv-scanner)\\): $not_covered_item(, $not_covered_item){0,12}\$"
+              not_covered_line=""
+              report_count_at=0
+              nothing_scanned_lines=()
+              nothing_scanned_pending=()
+              gate_lines=()
+              findings_lines=()
+              finding_total=0
+              head_line_number=0
+              # Where the scan is: 0 above the findings block, 1 inside it,
+              # 2 below it, where the pointer line is read, at most one, and
+              # 3 below that, where only next-step lines and then
+              # nothing-scanned lines are read.
+              head_stage=0
+              # The last line of the head block that was read and accepted.
+              # A pointer is believed only when it points below it.
+              head_end=2
+              control_count_at=""
+              control_proposed=0
+              control_first=0
+              control_last=0
+              verdict_at=""
+              # 1 when the head block carried a "trust-base: refused" or
+              # "trust-base: not given" run-level line: no rules were read,
+              # so conductor writes no pointer line and none is owed.
+              trust_base_no_rules=0
+              while IFS= read -r head_line || [ -n "$head_line" ]; do
+                head_line_number=$((head_line_number + 1))
+                if [ "$head_line_number" -le 2 ]; then
+                  continue
+                fi
+                if [ "$head_line_number" -gt 100 ] || [ "${#head_line}" -gt 600 ]; then
+                  break
+                fi
+                if [ "$head_stage" -eq 1 ]; then
+                  # Inside the findings block: finding lines, then the one
+                  # line that may close it. Anything else is read as the
+                  # pointer line or ends the scan.
+                  if [[ "$head_line" == 'finding: '* ]]; then
+                    finding_total=$((finding_total + 1))
+                    if [ "$finding_total" -le 25 ]; then
+                      if [[ "$head_line" == *'`'* ]] || ! [[ "$head_line" =~ $finding_shape ]]; then
+                        findings_lines+=('finding: (line omitted: unsafe characters)')
+                      else
+                        findings_lines+=("$head_line")
+                      fi
+                    fi
+                    head_end="$head_line_number"
+                    continue
+                  fi
+                  head_stage=2
+                  if [[ "$head_line" =~ $more_shape ]]; then
+                    findings_lines+=("$head_line")
+                    head_end="$head_line_number"
+                    continue
+                  fi
+                elif [ "$head_stage" -eq 0 ]; then
+                  if [ "${#gate_lines[@]}" -eq 0 ] && [[ "$head_line" =~ $run_level_shape ]]; then
+                    printf '%s\n\n' "$head_line" >> "$GITHUB_STEP_SUMMARY"
+                    if [[ "$head_line" == 'trust-base: '* ]]; then
+                      trust_base_no_rules=1
+                    fi
+                    head_end="$head_line_number"
+                    continue
+                  elif [[ "$head_line" =~ $gate_shape ]]; then
+                    gate_lines+=("$head_line")
+                    head_end="$head_line_number"
+                    continue
+                  elif [[ "$head_line" =~ $findings_shape ]]; then
+                    findings_lines+=("$head_line")
+                    findings_blocking_read=1
+                    head_stage=1
+                    head_end="$head_line_number"
+                    continue
+                  elif [[ "$head_line" =~ $none_blocking_shape ]]; then
+                    findings_lines+=("$head_line")
+                    head_stage=2
+                    head_end="$head_line_number"
+                    continue
+                  fi
+                  head_stage=2
+                fi
+                # Below the findings block: the pointer line, at most one and
+                # only as the first line here, then the next-step lines, then
+                # the nothing-scanned lines. The first line that is none of
+                # them ends the scan.
+                if [ "$head_stage" -eq 2 ]; then
+                  head_stage=3
+                  if [[ "$head_line" =~ $control_pointer_shape ]]; then
+                    control_count_at="${BASH_REMATCH[1]}"
+                    # Empty for "0 proposed", where the three groups took no
+                    # part in the match.
+                    if [ -n "${BASH_REMATCH[3]:-}" ]; then
+                      control_proposed="${BASH_REMATCH[3]}"
+                      control_first="${BASH_REMATCH[4]}"
+                      control_last="${BASH_REMATCH[5]}"
+                    fi
+                    verdict_at="${BASH_REMATCH[6]}"
+                    head_end="$head_line_number"
+                    continue
+                  fi
+                fi
+                # A next-step line: the closed shape whole, the same role in
+                # both places, on a run whose token says it blocked, for a
+                # gate whose own line above says it ran, enforced, and
+                # blocked, and a role not already read. At most five: there
+                # are five roles. A gate's line says it blocked in one of two
+                # ways, the two ways the renderer counts a gate as blocked:
+                # more than 0 blocking, under a findings count line that
+                # names blocking findings, or a non-zero exit with 0 blocking
+                # (a gate that blocked by its exit status alone, whose
+                # findings line, if any, names none). The line alone cannot
+                # tell that second way from an exit the renderer does not
+                # count (a vulnerabilities gate under present-on-base:
+                # report); it is the renderer that prints a next-step line
+                # only for a gate it counted, and the step checks only that
+                # the gate's line does not contradict it. A line of the shape
+                # that fails these is not written and the scan goes on to the
+                # next line: the shape is closed, so passing over it reads
+                # nothing a pull request wrote, and one gate's line cannot
+                # hide another's. Only above the nothing-scanned lines, which
+                # close the head block: a next-step line under one ends the
+                # scan, and the nothing-scanned lines read so far, no longer
+                # directly above the count line, are not copied.
+                if [ "${#nothing_scanned_pending[@]}" -eq 0 ] && [[ "$head_line" =~ $next_step_shape ]]; then
+                  if [ "${#next_step_lines[@]}" -lt 5 ] && [[ "$verdict_token" == 'blocked ('* || "$verdict_token" == 'advisory-blocked ('* ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[3]}" ]; then
+                    next_step_role="${BASH_REMATCH[1]}"
+                    next_step_product="${BASH_REMATCH[2]}"
+                    # Role and product are closed sets of letters and hyphens,
+                    # so they are safe in a regex as they are.
+                    next_step_gate_head="^gate $next_step_role \\($next_step_product( $gate_version| version unknown)?\\): ran, "
+                    next_step_counted_shape="$next_step_gate_head(exit [0-9]{1,3}|no exit code), [1-9][0-9]{0,5} blocking(, checked nothing)?\$"
+                    next_step_exit_shape="${next_step_gate_head}exit [1-9][0-9]{0,2}, 0 blocking(, checked nothing)?\$"
+                    next_step_listed=0
+                    for gate_line in "${gate_lines[@]}"; do
+                      if [[ "$gate_line" =~ $next_step_exit_shape ]] || { [ "$findings_blocking_read" -eq 1 ] && [[ "$gate_line" =~ $next_step_counted_shape ]]; }; then
+                        next_step_listed=1
+                      fi
+                    done
+                    if [ "$next_step_listed" -eq 1 ] && [[ "$next_step_roles" != *" $next_step_role "* ]]; then
+                      next_step_roles="$next_step_roles$next_step_role "
+                      next_step_lines+=("next-step: $next_step_role ($next_step_product) blocked. Full report: $next_step_where Where to record a reviewed finding: $next_step_docs")
+                    fi
+                  fi
+                  head_end="$head_line_number"
+                  continue
+                fi
+                # The nothing-scanned lines, last: at most two, believed only
+                # when the report's count line is directly under them.
+                if [ "${#gate_lines[@]}" -gt 0 ] && [ "${#nothing_scanned_pending[@]}" -lt 2 ] && [[ "$head_line" =~ $nothing_scanned_shape ]]; then
+                  nothing_scanned_pending+=("$head_line")
+                  continue
+                fi
+                if [ "${#nothing_scanned_pending[@]}" -gt 0 ] && [[ "$head_line" =~ $report_count_shape ]]; then
+                  nothing_scanned_lines=("${nothing_scanned_pending[@]}")
+                  head_end=$((head_line_number - 1))
+                fi
+                # Where the scan stopped, when that is the count line itself:
+                # the not-covered line is read directly under it, below.
+                if [ "${#gate_lines[@]}" -gt 0 ] && [[ "$head_line" =~ $report_count_shape ]]; then
+                  report_count_at="$head_line_number"
+                fi
+                break
+              done < "$TEXT_REPORT"
+              if [ "$report_count_at" -gt 0 ]; then
+                not_covered_candidate="$(sed -n "$((report_count_at + 1))p" "$TEXT_REPORT")"
+                if [ "${#not_covered_candidate}" -le 600 ] && [[ "$not_covered_candidate" =~ $not_covered_shape ]]; then
+                  not_covered_line="$not_covered_candidate"
+                fi
+              fi
+              if [ "${#nothing_scanned_lines[@]}" -gt 0 ]; then
+                for nothing_scanned_line in "${nothing_scanned_lines[@]}"; do
+                  printf '%s\n\n' "$nothing_scanned_line" >> "$GITHUB_STEP_SUMMARY"
+                done
+              fi
+              if [ "${#gate_lines[@]}" -gt 0 ]; then
+                {
+                  printf 'gates:\n\n```text\n'
+                  for gate_line in "${gate_lines[@]}"; do
+                    printf '%s\n' "$gate_line"
+                  done
+                  if [ -n "$not_covered_line" ]; then
+                    printf '%s\n' "$not_covered_line"
+                  fi
+                  printf '```\n\n'
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+              if [ "${#findings_lines[@]}" -gt 0 ]; then
+                {
+                  printf '```text\n'
+                  for findings_line in "${findings_lines[@]}"; do
+                    printf '%s\n' "$findings_line"
+                  done
+                  printf '```\n\n'
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+              # The next step for each gate that blocked, as text: every
+              # character of these lines is this step's own words and the
+              # role and product the closed shape above matched, and the
+              # address in them is a link only outside a code fence.
+              if [ "${#next_step_lines[@]}" -gt 0 ]; then
+                for next_step_line in "${next_step_lines[@]}"; do
+                  printf '%s\n\n' "$next_step_line" >> "$GITHUB_STEP_SUMMARY"
+                done
+              fi
+              # The pull-request control changes: the report's count line and
+              # its "  proposed  <product>" lines, READ AT THE LINE NUMBERS THE
+              # HEAD BLOCK GAVE and nowhere else (audit 2026-12-08, M1). This
+              # block used to look through the whole report for lines of those
+              # shapes, and a pull request can put text of any shape into the
+              # report below the head block (a dependency name, an allow
+              # value, a file name), so a line it wrote could be taken for the
+              # count, counted as a proposal, or end the search before the
+              # real lines were reached. Now no line is taken for what it
+              # looks like: conductor says which lines they are, in a closed
+              # shape in the head block, and a line elsewhere in the report is
+              # never read here whatever it says.
+              #
+              # The lines at those numbers are still checked, since the report
+              # is a file this step did not write: each is matched whole; the
+              # product must be one of the six fixed names (bounded by length
+              # checks rather than large regex repeat counts, which some regex
+              # libraries cap at 255); a rest holding a backtick, a CR or
+              # anything outside printable ASCII is replaced by a placeholder
+              # and never copied, since the block is a code fence. A line that
+              # is not what the pointer said it would be is replaced by a
+              # placeholder too: it is never dropped in silence, because the
+              # head block said a control change is there. At most 50 lines,
+              # and each copied line is cut to 1000 bytes, its last three
+              # "..." (the marker summaryField in src/escape.ts uses), so the
+              # block is at most about 51 KB: GitHub drops a step summary over
+              # 1 MiB whole, verdict included, and an allow value a pull
+              # request writes has no length of its own (review of M1).
+              # The count line has two leads: rules from the ref, or, on a run
+              # of the policy the pull request adds, no policy on the ref.
+              #
+              # A pointer is used only when it is consistent: the count line
+              # below the head block, the proposed lines below the count line
+              # and as many as the pointer says, the verdict line below
+              # both. One that is not is dropped, and the summary says the
+              # control changes could not be read.
+              count_shape='^  pull-request mode: (rules from [ -_a-~]{1,200}\.|no policy on [ -_a-~]{1,200}; this run previews the policy this pull request adds\.) [0-9]+ control change\(s\) [ -_a-~]*\.$'
+              proposed_shape='^  proposed  (conductor|dep-guard|vault-guard|intent-guard|gitleaks|osv-scanner) +(.*)$'
+              printable_shape='^[ -~]*$'
+              # The preview: the line two under the verdict line must be the
+              # header, whole, and only the one line right after it is read,
+              # to be copied below if it has the fixed shape.
+              preview_header='Preview under the proposed rules (does not affect the verdict)'
+              preview_shape='^preview: [0-9]+ gate\(s\), [0-9]+ finding\(s\), [0-9]+ could-not-run$'
+              preview_line=""
+              proposal_count_line=""
+              proposal_lines=()
+              control_unreadable=0
+              preview_at=""
+              if [ -n "$control_count_at" ]; then
+                if [ "$control_count_at" -le "$head_end" ] || [ "$verdict_at" -le "$control_count_at" ] || [ "$verdict_at" -le "$control_last" ]; then
+                  control_unreadable=1
+                elif [ "$control_proposed" -gt 0 ] && { [ "$control_first" -le "$control_count_at" ] || [ "$control_last" -lt "$control_first" ] || [ "$((control_last - control_first + 1))" -ne "$control_proposed" ]; }; then
+                  control_unreadable=1
+                fi
+                if [ "$control_unreadable" -eq 1 ]; then
+                  control_count_at=""
+                  control_proposed=0
+                  control_first=0
+                  control_last=0
+                else
+                  preview_at=$((verdict_at + 2))
+                fi
+              fi
+              # The last line this block has any reason to read.
+              report_read_to=0
+              if [ -n "$preview_at" ]; then
+                report_read_to=$((preview_at + 1))
+              fi
+              report_line_number=0
+              preview_header_found=0
+              if [ "$report_read_to" -gt 0 ]; then
+                while IFS= read -r report_line || [ -n "$report_line" ]; do
+                  report_line_number=$((report_line_number + 1))
+                  if [ "$report_line_number" -gt "$report_read_to" ]; then
+                    break
+                  fi
+                  if [ -n "$control_count_at" ] && [ "$report_line_number" -eq "$control_count_at" ]; then
+                    if [ "${#report_line}" -le 700 ] && [[ "$report_line" =~ $count_shape ]]; then
+                      proposal_count_line="${report_line#  }"
+                    else
+                      proposal_count_line='(count line omitted: not in its fixed shape; read the report)'
+                    fi
+                  elif [ "$control_proposed" -gt 0 ] && [ "$report_line_number" -ge "$control_first" ] && [ "$report_line_number" -le "$control_last" ]; then
+                    if [ "${#proposal_lines[@]}" -lt 50 ]; then
+                      if [[ "$report_line" =~ $proposed_shape ]]; then
+                        proposal_product="${BASH_REMATCH[1]}"
+                        proposal_rest="${BASH_REMATCH[2]}"
+                        if [[ "$proposal_rest" == *'`'* ]] || ! [[ "$proposal_rest" =~ $printable_shape ]]; then
+                          proposal_lines+=("proposed  ${proposal_product}  (line omitted: unsafe characters)")
+                        else
+                          proposal_copy="${report_line#  }"
+                          if [ "${#proposal_copy}" -gt 1000 ]; then
+                            proposal_copy="${proposal_copy:0:997}..."
+                          fi
+                          proposal_lines+=("$proposal_copy")
+                        fi
+                      else
+                        proposal_lines+=('proposed  (line omitted: not a proposed line; read the report)')
+                      fi
+                    fi
+                  elif [ -n "$preview_at" ] && [ "$report_line_number" -eq "$preview_at" ]; then
+                    if [ "$report_line" = "$preview_header" ]; then
+                      preview_header_found=1
+                    fi
+                  elif [ "$preview_header_found" -eq 1 ] && [ "$report_line_number" -eq "$((preview_at + 1))" ]; then
+                    if [ "${#report_line}" -le 200 ] && [[ "$report_line" =~ $preview_shape ]]; then
+                      preview_line="$report_line"
+                    fi
+                  fi
+                done < "$TEXT_REPORT"
+              fi
+              # A report that ends before a line the pointer named: said, not
+              # skipped.
+              if [ -n "$control_count_at" ] && [ -z "$proposal_count_line" ]; then
+                proposal_count_line='(count line omitted: not in its fixed shape; read the report)'
+              fi
+              if [ "$control_unreadable" -eq 1 ]; then
+                printf 'control changes:\n\n```text\n(could not be read from the report: its head block names lines that cannot be the control changes; read the report)\n```\n\n' >> "$GITHUB_STEP_SUMMARY"
+              elif [ -z "$control_count_at" ] && [ "$trust_base_passed" -eq 1 ] && [ "$trust_base_no_rules" -eq 0 ]; then
+                # NO POINTER ON A RUN HANDED A TRUST BASE (audit 2026-12-08,
+                # review of M1). conductor writes the pointer line on every
+                # report of a run that read its rules from a trust base, and
+                # only there (src/output-text.ts, renderText); a refused or
+                # not-given trust base reads no rules, prints its fixed
+                # "trust-base:" line in the head block instead, and owes none.
+                # Any other run handed one and showing no pointer is an older
+                # conductor that does not write it, or a newer one whose head
+                # block holds a line this Action's shapes do not know, so the
+                # scan ended above it. Either way the control changes are in
+                # the report and were not read: said, never left out in
+                # silence. A run with no trust base has no pointer to miss,
+                # and shows nothing here.
+                printf 'control changes:\n\n```text\n(could not be read from the report: its head block does not say where they are; read the report)\n```\n\n' >> "$GITHUB_STEP_SUMMARY"
+              elif [ -n "$control_count_at" ]; then
+                {
+                  printf 'control changes:\n\n```text\n'
+                  printf '%s\n' "$proposal_count_line"
+                  if [ "${#proposal_lines[@]}" -gt 0 ]; then
+                    for proposal_line in "${proposal_lines[@]}"; do
+                      printf '%s\n' "$proposal_line"
+                    done
+                  fi
+                  if [ "${#proposal_lines[@]}" -lt "$control_proposed" ] && [ "${#proposal_lines[@]}" -lt 50 ]; then
+                    printf '(%s proposed line(s) missing from the report; read the report)\n' "$((control_proposed - ${#proposal_lines[@]}))"
+                  elif [ "$control_proposed" -gt 50 ]; then
+                    printf '(%s more in the report)\n' "$((control_proposed - 50))"
+                  fi
+                  printf '```\n\n'
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+              # The preview's count line only, in its own fence, and only in
+              # the fixed shape matched above: everything else in the preview
+              # block is gate text run under head-proposed keys.
+              if [ -n "$preview_line" ]; then
+                printf 'preview under the proposed rules:\n\n```text\n%s\n```\n\n' "$preview_line" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+        fi
+        # SARIF WRITTEN, NOT UPLOADED (issue 104). This action never uploads
+        # the log itself; the caller's github/codeql-action/upload-sarif step
+        # does, and on a private repository with code scanning off nothing
+        # reads it. Said in the log and the summary so nobody assumes it was
+        # read. Only when the file is actually there and non-empty: a run
+        # that died before writing one has nothing to point at.
+        #
+        # The PATH IS AN INPUT, and on a pull_request event the workflow file
+        # comes from the pull request's own ref, so it is data: printed only
+        # when the whole of it is printable ASCII with no backtick and at
+        # most 200 bytes (the C locale above makes that a byte count), and
+        # replaced by a fixed phrase otherwise. The log line starts with
+        # "conductor:", so it can never start a workflow command.
+        if [ -s "$OUTPUT" ]; then
+          sarif_shape='^[ -~]+$'
+          sarif_log="the path in this step's sarif output"
+          sarif_summary="$sarif_log"
+          if [ "${#SARIF_PATH}" -le 200 ] && [[ "$SARIF_PATH" =~ $sarif_shape ]] && [[ "$SARIF_PATH" != *'`'* ]]; then
+            sarif_log="$SARIF_PATH"
+            sarif_summary="\`$SARIF_PATH\`"
+          fi
+          sarif_upload_hint='To read it in code scanning, add a github/codeql-action/upload-sarif step with if: always() after this one, as in the Quick start section of the conductor README.'
+          printf 'conductor: SARIF written to %s, not uploaded by this action. %s\n' "$sarif_log" "$sarif_upload_hint"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf 'SARIF written to %s, not uploaded by this action. %s\n\n' "$sarif_summary" "$sarif_upload_hint" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+        exit "$status"
 
     # OPT-IN, and OFF by an existing consumer's default. The README's own
-    # manual recipe ("The report as a pull request comment") already shows
-    # how to do this by hand: a second run of the gates in --format text,
-    # piped to `gh pr comment`. This step is the same idea, built in, made
-    # STICKY across re-runs with a hidden marker, and made FORK-SAFE: a
-    # posting failure warns and never fails the job.
+    # manual recipe ("The report as a pull request comment") shows how to do
+    # this by hand, piping a text report to `gh pr comment`. This step is the
+    # same idea, built in, made STICKY across re-runs with a hidden marker,
+    # and made FORK-SAFE: a posting failure warns and never fails the job.
+    #
+    # IT POSTS THE REPORT THE GATES STEP WROTE and never runs the gates
+    # itself, so the comment is the same run's answer as the job's exit code
+    # and the verdict token (issue #85). The one exception is an installed
+    # conductor too old to have --text-report, which the gates step flags
+    # with report-fallback, and which then gets the second run it always did.
     #
     # always(): composite-action steps stop after a failing prior step, and
     # the gates step above is exactly the one that fails on a blocking
@@ -748,8 +2127,20 @@ runs:
     # run then too. Nothing this step does can change the gates step's own
     # exit code, which composite actions carry through in the failed-step
     # shape regardless of what a later step does.
-    - name: Comment the report on the pull request
-      id: pr-comment
+    #
+    # TWO STEPS, AND ONLY THE SECOND HOLDS A TOKEN. This one, "Render the
+    # report", does everything up to and including the fallback conductor run
+    # and writes the comment body to a file under the runner temp; it has NO
+    # token in its environment, so conductor and every gate it spawns inherit
+    # none, on any event, including pull_request_target where github.token
+    # usually has write scope. The next step, "Post the report", holds
+    # GH_TOKEN and runs only the node poster on that file. Before the split
+    # this was one step with GH_TOKEN in its env, and its fallback path ran
+    # conductor with it. That claim is about this step's own env, and
+    # a job-level GH_TOKEN or GITHUB_TOKEN that the calling workflow sets
+    # is inherited by every step and is not stripped.
+    - name: Render the report
+      id: pr-render
       if: |
         always() &&
         inputs.pr-comment == 'true' &&
@@ -764,19 +2155,25 @@ runs:
         # after the audit has actually passed. REASON is for the message.
         VERIFICATION_OK: ${{ steps.install.outputs.verification-ok }}
         VERIFICATION_REASON: ${{ steps.install.outputs.verification-reason }}
+        # What the note SAYS branches on what actually happened, not on the
+        # one flag above: verification-failed is written only when the
+        # signature audit itself failed; the outcomes say whether the
+        # validate step refused the inputs or the install step died some
+        # other way (an npm too old to verify, an npm install failure).
+        VERIFICATION_FAILED: ${{ steps.install.outputs.verification-failed }}
+        TRUST_BASE_SHA: ${{ steps.fetch-base.outputs.sha }}
+        VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+        INSTALL_OUTCOME: ${{ steps.install.outcome }}
+        # From the gates step: the text report its own run wrote (empty when
+        # the step never got that far), and report-fallback when the installed
+        # conductor is too old to write one. See the note in the script.
+        TEXT_REPORT: ${{ steps.gates.outputs.text-report }}
+        REPORT_FALLBACK: ${{ steps.gates.outputs.report-fallback }}
         # The same absolute path the gates step uses, for the same reasons.
         # This step is where the missing-binary line actually surfaced on
         # 2026-09-22, because it runs `if: always()` and so ran after the
         # install step had already failed.
         CONDUCTOR_BIN: ${{ runner.temp }}/conductor-gates/bin/conductor
-        # gh reads its token from GH_TOKEN itself; nothing here puts it on a
-        # command line. github.token is read-only on a fork pull_request,
-        # which is what makes the posting step below fail there -- see
-        # scripts/pr-comment.mjs, which turns that failure into a warning
-        # rather than letting it propagate.
-        GH_TOKEN: ${{ github.token }}
-        GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
         # The same four inputs the gates step reads, so this run can mirror
         # it exactly. Read as variables rather than expanded into the
         # script, the same as every other input in this file.
@@ -785,25 +2182,34 @@ runs:
         SPEC: ${{ inputs.spec }}
         STAGE: ${{ inputs.stage }}
         GITHUB_BASE_REF: ${{ github.base_ref }}
-        # The bundled script lives in THIS action's own tree, not the
-        # consumer's checkout, so it is reached by github.action_path rather
-        # than by a path relative to working-directory.
-        ACTION_PATH: ${{ github.action_path }}
-        # Empty by default. Only worth setting when this action runs more
-        # than once against the same pull request in one workflow (a
-        # monorepo running it per package), so each run's comment stays its
-        # own rather than fighting over one.
-        PR_COMMENT_MARKER: ${{ inputs.pr-comment-marker }}
+        # Whether the gates step passed --adoption-proposal to its own run,
+        # for the fallback run below: "true" or empty.
+        ADOPTION_PROPOSAL: ${{ steps.gates.outputs.adoption-proposal }}
+        # Mirrored from the gates step, so the rendered comment's own verdict
+        # line matches the job's actual exit code: with advisory: true the
+        # gates step exits 0 on a blocking finding, and a comment rendered
+        # without the same flag would say "verdict: exit 1" underneath it.
+        ADVISORY: ${{ inputs.advisory }}
       run: |
         set -eu
+        # The same as the gates step, for the one fallback that runs conductor here.
+        export GIT_NO_REPLACE_OBJECTS=1
 
-        # A SECOND RUN OF THE GATES, purely to render the text report. The
-        # gates step above already wrote the verdict as SARIF; conductor has
-        # one format per run, so getting the human-readable report this
-        # action already documents (the README's own "conductor: clean,
-        # nothing blocked..." line) means asking again. `|| true`,
-        # deliberately: a blocking finding is this run's non-zero exit, and
-        # that verdict belongs to the gates step, not to this one.
+        # THIS STEP DOES NOT RUN THE GATES. The gates step already wrote the
+        # human-readable report, from the same run that wrote the SARIF log and
+        # set the job's exit code (--text-report, issue #85), and that file is
+        # what gets posted. So the comment, the verdict token on its second
+        # line and the job's verdict are one run's answer. This step used to
+        # re-run conductor purely to render text, since a run has one format,
+        # and the two runs could disagree whenever a gate's answer was time or
+        # network dependent.
+        #
+        # The ONE case that still runs conductor here is the fallback: an
+        # installed conductor too old to have --text-report, which the gates
+        # step marks with report-fallback. It is the render run this step
+        # always did, with `|| true` for the same reason as ever: a blocking
+        # finding is that run's non-zero exit, and the verdict belongs to the
+        # gates step.
         #
         # Guarded, deliberately: this assignment runs under `set -eu` before
         # any `|| true` appears in the step. Left bare, a `mktemp` failure
@@ -812,7 +2218,12 @@ runs:
         # step that only exists to post an advisory comment. The `|| { ... }`
         # form is exempt from `set -e`: a command's failure inside an `||`
         # list never triggers it, only a bare command's would.
-        REPORT_FILE="$(mktemp)" || {
+        #
+        # Under the RUNNER TEMP, outside the workspace, because the file
+        # crosses to the next step ("Post the report") by PATH, published as
+        # this step's `report` output. A run that cannot make one publishes
+        # nothing, and the post step's own condition then skips it.
+        REPORT_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/conductor-pr-comment.XXXXXX")" || {
           echo "::warning::conductor: could not create a temporary file for the pull request comment step; skipping the pull request comment. The gate's own verdict is unaffected."
           exit 0
         }
@@ -828,10 +2239,19 @@ runs:
         if [ -n "$TRUST_BASE" ]; then
           ARGS+=(--trust-base "$TRUST_BASE")
         elif [ -n "${GITHUB_BASE_REF:-}" ]; then
-          ARGS+=(--trust-base "origin/$GITHUB_BASE_REF")
+          # The full commit id the "Fetch the trust base" step published,
+          # exactly what the gates step passed (never a ref name).
+          ARGS+=(--trust-base "$TRUST_BASE_SHA")
         fi
         if [ -n "$SPEC" ]; then
           ARGS+=(--spec "$SPEC")
+        fi
+        # Mirrors the gates step's own guard exactly, spelled the same way,
+        # so the rendered comment's verdict line agrees with the job's actual
+        # exit code: see the comment on the gates step's own copy of this
+        # line for why advisory only ever maps exit 1, never exit 2.
+        if [ "${ADVISORY:-}" = "true" ]; then
+          ARGS+=(--advisory)
         fi
         # NO RENDER RUN when the install could not be verified. At that point
         # the umbrella is precisely the thing that failed verification, so
@@ -847,25 +2267,143 @@ runs:
         # verification failed" on their own pull request will reasonably fear
         # a compromise; the common cause is a transient outage and the comment
         # has to say so, or it escalates a hiccup into an incident.
-        if [ "${VERIFICATION_OK:-}" = "true" ]; then
-          "$CONDUCTOR_BIN" "${ARGS[@]}" || true
+        #
+        # FOUR BRANCHES, in this order:
+        #   1. not verified: the note above, and conductor is never run.
+        #   2. verified and the gates step wrote a non-empty text report: post
+        #      that file, byte for byte, and run nothing.
+        #   3. verified, and the gates step flagged an old conductor: the
+        #      fallback render run.
+        #   4. verified, but there is no report: the run did not get as far as
+        #      writing one (the fetch step failed and the gates never ran, or
+        #      conductor died before it wrote one). Say that, rather than post
+        #      an empty comment or a stale one; the gates step removes any
+        #      previous file before it runs.
+        #
+        # THE WORDING FOLLOWS WHAT HAPPENED (C5). The registry-outage sentence
+        # is true only of a failed signature audit, so it is printed only
+        # then; a validate-step refusal or an install failure before the audit
+        # gets its own truthful sentence, and an unknown state says only that
+        # verification did not complete.
+        if [ "${VERIFICATION_OK:-}" != "true" ]; then
+          {
+            if [ "${VALIDATE_OUTCOME:-}" = "failure" ]; then
+              printf '%s\n\n' 'Conductor could not run. The action refused its own inputs before installing anything (for example a pinned version below what this action tag ships, or a trust-base input on a pull request), so no gate ran and nothing was checked on this pull request. This is a workflow configuration problem, not a finding about this repository.'
+              printf '%s\n' 'The output of the "Validate the pinned versions" step in the job log names the input that was refused.'
+            elif [ "${VERIFICATION_FAILED:-}" = "true" ]; then
+              printf '%s\n\n' 'Conductor could not run. The gate packages were not verified, so no gate ran and nothing was checked on this pull request. This is not a finding about this repository.'
+              printf '%s\n\n' "${VERIFICATION_REASON:-No reason was recorded. The job log has the failing step.}"
+              printf '%s\n' 'Conductor verifies its tools against the registry (npm audit signatures, over the installed gate packages and their dependencies) before running, and refuses to trust one it could not verify. The reason is given above. A registry or sigstore outage produces this too. This step already retried once; re-run the job once, and treat a repeat as real.'
+            elif [ "${INSTALL_OUTCOME:-}" = "failure" ]; then
+              printf '%s\n\n' 'Conductor could not run. The install step failed before the gate packages could be verified (for example an npm too old to verify signatures, or the npm install itself failing), so no gate ran and nothing was checked on this pull request. This is not a finding about this repository.'
+              printf '%s\n' 'The output of the "Install the gates outside the workspace" step in the job log says which.'
+            else
+              printf '%s\n\n' 'Conductor could not run. Verification of the gate packages did not complete, so no gate ran and nothing was checked on this pull request. This is not a finding about this repository.'
+              printf '%s\n' 'The job log has the failing step.'
+            fi
+          } > "$REPORT_FILE"
+        elif [ -n "${TEXT_REPORT:-}" ] && [ -s "$TEXT_REPORT" ]; then
+          # The mktemp file above is unused on this branch: delete it.
+          rm -f "$REPORT_FILE"
+          REPORT_FILE="$TEXT_REPORT"
+        elif [ "${REPORT_FALLBACK:-}" = "true" ]; then
+          # THE ADOPTION PROPOSAL FLAG IS THE GATES STEP'S DECISION (issue
+          # 101), never this step's. This second run passes it exactly when
+          # the first did, read from that step's own output, and decides
+          # nothing and probes nothing itself: two decisions could disagree,
+          # and a comment that says `proposal (N)` beside a job the gates
+          # step refused would be the worse of the two to get wrong.
+          if [ "${ADOPTION_PROPOSAL:-}" = "true" ]; then
+            ARGS+=(--adoption-proposal)
+          fi
+          # Run with the OIDC request variables removed: a caller whose job
+          # grants id-token: write has the runner expose them to every step,
+          # and conductor and its gates have no use for them.
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            "$CONDUCTOR_BIN" "${ARGS[@]}" || true
         else
           {
-            printf '%s\n\n' 'Conductor could not run. The gate packages were not verified, so no gate ran and nothing was checked on this pull request. This is not a finding about this repository.'
-            printf '%s\n\n' "${VERIFICATION_REASON:-No reason was recorded. The job log has the failing step.}"
-            printf '%s\n' 'Conductor verifies its tools against the registry before running, and refuses to trust one it could not verify. A registry or sigstore outage produces this too.'
+            printf '%s\n\n' 'Conductor did not produce a report on this run, so there is nothing to show here. The run stopped before a report was written (for example the trust base could not be fetched, or an earlier step failed). This is not a finding about this repository.'
+            printf '%s\n' 'The job log has the failing step.'
           } > "$REPORT_FILE"
         fi
 
+        # Handed to the post step by PATH, never by content: the report is
+        # conductor's own output, but it can carry a finding's text or a path
+        # taken from the scanned repository, and neither belongs in a step
+        # output or on a command line.
+        printf 'report=%s\n' "$REPORT_FILE" >> "$GITHUB_OUTPUT"
+
+    # The only other step that holds a token (with "Fetch the trust base"),
+    # and it runs NOTHING but the poster. scripts/pr-comment.mjs reads the
+    # file the render step wrote, wraps it in a fenced block behind a hidden
+    # sticky marker, and never exits non-zero: a posting failure -- most
+    # commonly a fork pull_request's read-only token -- prints a ::warning::
+    # and returns. Skipped when the render step published no file.
+    - name: Post the report
+      id: pr-post
+      if: |
+        always() &&
+        inputs.pr-comment == 'true' &&
+        (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
+        steps.pr-render.outputs.report != ''
+      shell: bash
+      # The runner temp, never the checkout: gh (and the shell around it) must
+      # not run inside a tree the pull request controls.
+      working-directory: ${{ runner.temp }}
+      env:
+        REPORT_FILE: ${{ steps.pr-render.outputs.report }}
+        # gh reads its token from GH_TOKEN itself; nothing here puts it on a
+        # command line. github.token is read-only on a fork pull_request,
+        # which is what makes the posting fail there; the poster turns that
+        # into a warning rather than letting it propagate.
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        # The bundled script lives in THIS action's own tree, not the
+        # consumer's checkout, so it is reached by github.action_path rather
+        # than by a path relative to working-directory.
+        ACTION_PATH: ${{ github.action_path }}
+        # Empty by default. Only worth setting when this action runs more
+        # than once against the same pull request in one workflow (a
+        # monorepo running it per package), so each run's comment stays its
+        # own rather than fighting over one.
+        PR_COMMENT_MARKER: ${{ inputs.pr-comment-marker }}
+        # Absolute paths from the first step, resolved before the gate
+        # packages were installed, so neither the poster nor the gh it runs
+        # with this step's token can be a bin linked by a gate package (audit
+        # finding F1). Never resolved by name in this step.
+        NODE_BIN: ${{ steps.tools.outputs.node }}
+        GH_BIN: ${{ steps.tools.outputs.gh }}
+        # For the summary's line about which commit was judged: what the
+        # gates step recorded from git, each a full commit id or empty, and
+        # whether the judged commit is the pull request's merge ref with no
+        # second parent to read.
+        # Display only; the poster drops anything that is not a full commit
+        # id.
+        JUDGED_COMMIT: ${{ steps.gates.outputs.judged-commit }}
+        JUDGED_MERGE_OF: ${{ steps.gates.outputs.judged-merge-of }}
+        JUDGED_SHALLOW_MERGE: ${{ steps.gates.outputs.judged-shallow-merge }}
+      run: |
+        set -eu
+
+        if [ -z "${NODE_BIN:-}" ] || [ -z "${GH_BIN:-}" ]; then
+          echo "::warning::conductor: the comment step needs node and the GitHub CLI on PATH before this action starts, and the first step did not find one of them (node: '${NODE_BIN:-}', gh: '${GH_BIN:-}'); skipping the pull request comment. The gate's own verdict is unaffected."
+          exit 0
+        fi
         # The report reaches the poster BY FILE PATH, never by interpolating
-        # its bytes into a command: it is conductor's own output, but it can
-        # carry a finding's text or a path taken from the scanned repository,
-        # and neither belongs on a command line. scripts/pr-comment.mjs reads
-        # it, wraps it in a fenced block behind a hidden sticky marker, and
-        # never exits non-zero: a posting failure -- most commonly a fork
-        # pull_request's read-only token -- prints a ::warning:: and returns.
-        NODE_ARGS=(--report "$REPORT_FILE" --pr "$PR_NUMBER" --repo "$GITHUB_REPOSITORY")
+        # its bytes into a command.
+        NODE_ARGS=(--report "$REPORT_FILE" --pr "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --gh "$GH_BIN")
         if [ -n "$PR_COMMENT_MARKER" ]; then
           NODE_ARGS+=(--marker "$PR_COMMENT_MARKER")
         fi
-        node "$ACTION_PATH/scripts/pr-comment.mjs" "${NODE_ARGS[@]}"
+        if [ -n "${JUDGED_COMMIT:-}" ]; then
+          NODE_ARGS+=(--commit "$JUDGED_COMMIT")
+        fi
+        if [ -n "${JUDGED_MERGE_OF:-}" ]; then
+          NODE_ARGS+=(--merge-of "$JUDGED_MERGE_OF")
+        fi
+        if [ "${JUDGED_SHALLOW_MERGE:-}" = "true" ]; then
+          NODE_ARGS+=(--shallow-merge)
+        fi
+        "$NODE_BIN" "$ACTION_PATH/scripts/pr-comment.mjs" "${NODE_ARGS[@]}"

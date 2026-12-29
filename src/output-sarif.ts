@@ -2,8 +2,9 @@
 //
 // SARIF is the family's published finding format; the envelope in
 // envelope.ts is internal and never leaves this process. The mapping below
-// is dep-guard's mapping, applied to all three gates from one place, which
-// is the whole point: three hand-written emitters is how a family ends up
+// is dep-guard's mapping, applied to every gate (the three family gates and
+// the two external ones) from one place, which is the whole point: one
+// hand-written emitter per gate is how a family ends up
 // with one tool emitting absolute paths and another omitting fingerprints
 // entirely, and both of those really happened here.
 //
@@ -14,26 +15,35 @@
 //    name and version come from that gate; a gate whose version could not
 //    be read gets no version field rather than a placeholder.
 //
+//  - EVERY GATE RUN SAYS WHETHER ITS EXECUTION SUCCEEDED. Each gate's run
+//    carries invocations[0].executionSuccessful: true when the gate ran and
+//    its output was read, false when it did not complete. That is what the
+//    field is for, and a consumer reading one run should not have to go to
+//    another run to learn whether this one's empty results mean "clean".
+//
+//  - A GATE THAT RAN AND FAILED GETS ITS OWN RUN, with executionSuccessful
+//    false and a toolExecutionNotification giving the reason, even when it
+//    produced no findings. Its check was spawned and was stopped, crashed,
+//    exited with a code that is not a verdict, or printed something that
+//    could not be read: that IS something the tool did, so its name on the
+//    run is true. Until 1.0 such a gate got no run, and the umbrella's
+//    conductor/gate-failed result was the only place the log said anything
+//    about it (issue 104).
+//
 //  - A GATE THAT NEVER RAN GETS NO RUN. The tempting alternative is an
 //    empty run named for the missing product, which would put that tool's
 //    name on something it never did. The umbrella's own findings about it
-//    (conductor/gate-missing) go into a final run whose driver IS the
+//    (conductor/gate-missing, or conductor/gate-failed for a gate the
+//    umbrella declined to spawn) go into a final run whose driver IS the
 //    umbrella, which is the only honest owner of a statement about a tool
-//    that is not installed.
+//    that did not run. Which could-not-run reasons mean "never ran" is
+//    decided in one table, CHECK_RAN below, total over the reasons.
 //
-//    The rule is written for a gate that never ran, and it currently also
-//    covers a gate that RAN AND FAILED, which is a different thing: the
-//    SARIF-native shape for that one is its own run carrying
-//    invocations[0].executionSuccessful: false. That is deliberately not
-//    done here yet, because it changes the run list of every log with a
-//    failing gate in it and this release is a fix rather than a format
-//    change. The consequence is that conductor/gate-failed in the
-//    umbrella's run is the ONLY place such a log can say anything at all
-//    about the failure, which is why that finding carries the child's own
-//    stderr (normalizeFailedGate in normalize.ts). A dogfood run found the
-//    gap the other way round: the text report printed dep-guard naming an
-//    unparseable lockfile and the log beside it said only that the gate had
-//    exited 2.
+//    The umbrella's conductor/gate-failed and conductor/gate-output-
+//    unparseable RESULTS are unchanged by the two rules above and still
+//    carry the child's own stderr (normalizeFailedGate in normalize.ts):
+//    they are the alert a reviewer meets, and the gate's run is the tool
+//    status beside it.
 //
 //  - A STATEMENT ABOUT COVERAGE OR CONFIGURATION IS A NOTIFICATION, NOT A
 //    FINDING. A gate deferred to a later stage, a gate the policy told not
@@ -118,10 +128,28 @@
 //    field were ever carried.
 
 import type { Finding, Severity } from './envelope.js';
-import type { GateOutcome } from './gate-runner.js';
+import { gateExitBlocks } from './exit-codes.js';
+import {
+  type CouldNotRunReason,
+  type GateOutcome,
+  cleanOutputLine,
+  cleanPreviewLine,
+  versionCharacters,
+} from './gate-runner.js';
 import { NATIVE_CONTRACT_PATH, isLegacyContractPath } from './intent-prepare.js';
+import { INTENT_WARNING } from './normalize.js';
+import { GATE_DID_NOT_COMPLETE, PATH_FALLBACK } from './rule-ids.js';
+import {
+  baseMovedSentences, gateOutcomeWords, intentEmptyChangeSet, intentNothingWording,
+  intentCheckedNothing,
+  INTENT_NO_CONTRACT_FALLBACK,
+  intentSkipReason,
+  skewFound,
+  skewPlace,
+} from './output-text.js';
 import { POLICY_FILE_NAME } from './policy.js';
-import type { RunResult } from './run.js';
+import { policyChangeLine } from './policy-diff.js';
+import { type RunResult, guardPreview, isProposal, ranProposedPolicy } from './run.js';
 
 const SARIF_SCHEMA =
   'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json';
@@ -330,7 +358,7 @@ function withFallbackLocation(
   );
 }
 
-function toResult(finding: Finding, fallbackUri: string): Record<string, unknown> {
+function toResult(finding: Finding, fallbackUri: string, proposal = false): Record<string, unknown> {
   // A path that escapes the source root gets no physical location, so the
   // path itself is carried here instead. Dropping a location is honest;
   // dropping the information as well would just lose the finding's subject.
@@ -345,6 +373,11 @@ function toResult(finding: Finding, fallbackUri: string): Record<string, unknown
       severity: finding.severity,
       severityIsDerived: finding.severityIsDerived,
       fingerprintStability: finding.fingerprint?.stability ?? 'none',
+      // On a run of the policy a pull request adds (issue 101): `blocking`
+      // above is what the proposed policy WOULD do, and nothing was enforced.
+      // On the result itself, so a consumer that reads results and never the
+      // run's properties still cannot take it for an enforced verdict.
+      ...(proposal ? { proposal: true } : {}),
       ...(unplaceable.length === 0 ? {} : { unresolvablePaths: unplaceable }),
       // The details bag verbatim. Not reshaped, not filtered: it is where
       // each gate puts what it actually established.
@@ -354,6 +387,18 @@ function toResult(finding: Finding, fallbackUri: string): Record<string, unknown
 
   if (finding.fingerprint !== null) {
     entry.partialFingerprints = { [fingerprintKey(finding.fingerprint.scope)]: finding.fingerprint.value };
+  }
+
+  // SARIF's own baselineState, only where the umbrella has a baseline to
+  // support it: an osv result from a compared pull-request run, `new` for
+  // introduced (including every finding in a lockfile the comparison was
+  // unavailable for) and `unchanged` for present-on-base. A run with no
+  // comparison sets no label, and so no state.
+  const baseline = finding.details.baseline;
+  if (baseline === 'introduced') {
+    entry.baselineState = 'new';
+  } else if (baseline === 'present-on-base') {
+    entry.baselineState = 'unchanged';
   }
 
   // Unconditional. The old code omitted the key when there was nothing
@@ -396,9 +441,11 @@ interface Notification {
    * not a result either, because there is no code and no configuration it is
    * about; it is the run failing closed, and a consumer reading only the log
    * has to be able to tell it from a clean scan of a repository with no
-   * gates enabled.
+   * gates enabled. The same holds for a refused gate program, and for the
+   * one notification a GATE'S run can carry, conductor/gate-did-not-complete:
+   * that is the run itself failing, not a statement about coverage.
    */
-  level?: 'note' | 'error';
+  level?: 'note' | 'warning' | 'error';
 }
 
 function toNotification(notification: Notification): Record<string, unknown> {
@@ -421,11 +468,14 @@ function notificationDeclarations(
 }
 
 /**
- * How the umbrella's own run went, and what it has to say about coverage.
+ * How a run went: whether the analysis completed, and what the run has to
+ * say about that.
  *
- * Only the umbrella's run gets one. A gate's run describes what that gate
- * found, and this package has no standing to write an invocation object
- * under another tool's driver name.
+ * Every run gets one. On the umbrella's run the notifications are its
+ * statements about coverage. On a gate's run executionSuccessful is the one
+ * thing this package can say about a run of another tool from what it saw
+ * itself (the gate was spawned and its output read, or not), and the only
+ * notification is the reason it did not complete, when it did not.
  */
 interface Invocation {
   /**
@@ -440,6 +490,17 @@ interface Invocation {
   notifications: Notification[];
 }
 
+/**
+ * The trust base as the log carries it: the per-key changes become their
+ * rendered lines (escaped and truncated), never the raw head values.
+ */
+function sarifTrustBase(trustBase: NonNullable<RunResult['trustBase']>): Record<string, unknown> {
+  const { policyChanges, ...rest } = trustBase;
+  return policyChanges === undefined
+    ? rest
+    : { ...rest, policyChanges: policyChanges.map(policyChangeLine) };
+}
+
 function makeRun(
   name: string,
   version: string | null,
@@ -447,7 +508,9 @@ function makeRun(
   /** The artifact a result with no location of its own is filed against. */
   fallbackUri: string,
   properties?: Record<string, unknown>,
-  invocation?: Invocation
+  invocation?: Invocation,
+  /** Whether this is a run of the policy a pull request adds (issue 101). */
+  proposal = false
 ): Record<string, unknown> {
   const notifications = invocation?.notifications ?? [];
   return {
@@ -466,7 +529,7 @@ function makeRun(
           : { notifications: notificationDeclarations(notifications) }),
       },
     },
-    results: findings.map((finding) => toResult(finding, fallbackUri)),
+    results: findings.map((finding) => toResult(finding, fallbackUri, proposal)),
     ...(invocation === undefined
       ? {}
       : {
@@ -498,7 +561,7 @@ function makeRun(
  */
 function diagnosticFindings(result: RunResult): Finding[] {
   return result.gates.flatMap((gate) =>
-    gate.diagnostics.map((diagnostic) => ({
+    gate.diagnostics.filter((diagnostic) => !COVERAGE_NOTES.has(diagnostic.code)).map((diagnostic) => ({
       schemaVersion: 1 as const,
       product: UMBRELLA_DRIVER_NAME,
       productVersion: null,
@@ -571,7 +634,7 @@ function legacyStateDirNotifications(result: RunResult): Notification[] {
       {
         id: 'intent-guard/legacy-state-dir',
         message:
-          `The ${gate.role} gate (${gate.product}) read its frozen contract from ` +
+          `The ${gate.role} gate (${gate.product}) read its ${source.unfrozen === true ? 'unfrozen draft' : 'frozen'} contract from ` +
           `${source.path}, the state directory intent-guard used before 1.3.0. This run's ` +
           `verdict is unaffected. 1.3.0 renamed that directory, reads the old one while it ` +
           `is the only one there, and migrates it on its first write, after which the ` +
@@ -608,13 +671,34 @@ function excludedNotifications(result: RunResult): Notification[] {
 }
 
 /**
+ * The gates skipped because the head tree equals the trust base's tree, as
+ * notifications (issue #69).
+ *
+ * Same discriminator as excludedNotifications just above: how much of the
+ * policy this run covered is a statement about the run, not about anybody's
+ * code, so it is a NOTE and never a result. Reachable only on the one
+ * accepted equal-tree shape (a merge commit whose first parent is the trust
+ * base; see trust-base.ts), where every enabled gate whose profile does not
+ * say readsHistory is recorded here instead of being spawned.
+ */
+function treeUnchangedNotifications(result: RunResult): Notification[] {
+  return result.treeUnchanged.map((gate) => ({
+    id: 'conductor/tree-unchanged',
+    message:
+      `The ${gate.role} gate (${gate.product}) did not run: the head tree is identical to the ` +
+      'base tree, so there is no change for this gate to judge.',
+    details: { role: gate.role, product: gate.product },
+  }));
+}
+
+/**
  * The gates that had nothing to check, as notifications.
  *
  * The descriptor id is the GATE'S namespace rather than the umbrella's,
  * because the statement is about that gate's coverage of this branch and a
  * consumer filtering on `intent-guard/` should see it. The run it lands in is
- * still the umbrella's, by the rule at the top of this file: a gate that
- * produced no tool output gets no run of its own, whatever it says.
+ * still the umbrella's: the statement is the umbrella's reading of the
+ * gate's coverage, not something the gate reported about itself.
  *
  * The comment that used to sit here said this was kept consistent with
  * gate-deferred and gate-not-enforced, and that whether the whole family
@@ -648,6 +732,30 @@ function excludedNotifications(result: RunResult): Notification[] {
  * keep answering it the same way.
  */
 function skippedNotifications(result: RunResult): Notification[] {
+  return [...preparedSkipNotifications(result), ...ranAndCheckedNothingNotifications(result)];
+}
+
+/**
+ * An intent gate that RAN and checked nothing (issue 103): intent-guard
+ * 1.10.4's skipReason on a directly spawned run, or, before it, no contract
+ * found with require-frozen off. Filed under the same id as the
+ * pull-request path's no-contract skip, with the same message shape and the
+ * gate's own sentence as the detail, because it is the same state and a
+ * consumer filtering on intent-guard/no-contract should see both. The same
+ * predicate the text report reads (intentCheckedNothing), so the two agree.
+ * The gate's own run is still in the log, since it did run.
+ */
+function ranAndCheckedNothingNotifications(result: RunResult): Notification[] {
+  return result.gates.filter(intentCheckedNothing).map((gate) => ({
+    id: `${gate.product}/no-contract`,
+    message:
+      `The ${gate.role} gate (${gate.product}) checked nothing on this branch. ` +
+      (intentSkipReason(gate) ?? INTENT_NO_CONTRACT_FALLBACK),
+    details: { role: gate.role, product: gate.product, reason: 'no-contract' },
+  }));
+}
+
+function preparedSkipNotifications(result: RunResult): Notification[] {
   return result.skipped.map((gate) => ({
     // The reason IS the second half of the id, which keeps
     // intent-guard/no-contract exactly where consumers already have it and
@@ -658,8 +766,88 @@ function skippedNotifications(result: RunResult): Notification[] {
     id: `${gate.product}/${gate.reason}`,
     message:
       `The ${gate.role} gate (${gate.product}) checked nothing on this branch. ${gate.detail}`,
-    details: { role: gate.role, product: gate.product, reason: gate.reason },
+    details: {
+      role: gate.role,
+      product: gate.product,
+      reason: gate.reason,
+      // The full tied list here; the message caps it for reading.
+      ...(gate.selection?.why === 'ambiguous'
+        ? { tied: gate.selection.tied, tiedCount: gate.selection.tied.length }
+        : {}),
+      ...(gate.selection === undefined || gate.selection.legacy === null
+        ? {}
+        : { legacySelection: gate.selection.legacy }),
+    },
   }));
+}
+
+/**
+ * A spec the branch-name convention chose on thin evidence, as a NOTE.
+ *
+ * A notification by the rule above: it says how much this run's verdict can
+ * be trusted to be about the right contract, which is a statement about the
+ * run's coverage, true on every run of this branch until somebody pins the
+ * spec. The verdict and enforcement are unchanged by it.
+ */
+function weakMatchNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) => {
+    const source = gate.intent?.contractSource;
+    if (source === undefined || source.kind !== 'imported' || source.match?.strength !== 'weak') {
+      return [];
+    }
+    const match = source.match;
+    return [
+      {
+        id: `${gate.product}/spec-weak-match`,
+        message:
+          `The ${gate.role} gate (${gate.product}) used ${source.spec}, chosen by the branch name on ` +
+          `a weak match (${match.weakBecause.join(', ')}). Name the spec with a "Spec: <path>" line ` +
+          'or --spec, or rename the branch to the spec name, to be sure it is the right contract.',
+        details: {
+          role: gate.role,
+          product: gate.product,
+          spec: source.spec,
+          shared: match.shared,
+          weakBecause: match.weakBecause,
+          runnerUp: match.runnerUp,
+          ...(match.legacy === null ? {} : { legacySelection: match.legacy }),
+        },
+      },
+    ];
+  });
+}
+
+/**
+ * intent-guard 1.7.0's own advance-notice warnings, as notifications.
+ *
+ * A frozen contract's protected_paths or allowed_paths entry that no git
+ * path can ever match is a statement about that contract's own
+ * configuration, in the same sense skippedNotifications above already
+ * describes: nothing went wrong with this commit, nobody's code is at
+ * fault, and the statement is true of every run against this contract until
+ * it is edited. As a result it belongs beside no-contract and the rest, a
+ * notification rather than a result, so it never gains a severity, a
+ * fingerprint, or a place in the exit code.
+ *
+ * Read off `run.diagnostics` rather than `diagnostics`, deliberately: this
+ * repository's `diagnostics` field is the umbrella's OWN fixed set of ids
+ * (see AGENTS.md), and intent-guard/warning is not one of them. It is the
+ * gate's own statement, carried through unchanged, the same way
+ * dep-guard's online-deadline-exceeded diagnostic already prints under the
+ * gate in the text report; this is the SARIF half of that same channel,
+ * scoped to intent-guard's own warning code so a future run-diagnostic on
+ * another gate does not silently start appearing here too.
+ */
+function intentWarningNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) =>
+    gate.run.diagnostics
+      .filter((diagnostic) => diagnostic.code === INTENT_WARNING)
+      .map((diagnostic) => ({
+        id: diagnostic.code,
+        message: diagnostic.message,
+        details: { role: gate.role, product: gate.product },
+      }))
+  );
 }
 
 /**
@@ -682,12 +870,17 @@ function skippedNotifications(result: RunResult): Notification[] {
  * gate that raised each line is in the details.
  */
 function proposalNotifications(result: RunResult): Notification[] {
+  // On a run of the policy the pull request adds, no rule came from the ref:
+  // it has no policy. What did not take effect is said without that claim.
+  const source = ranProposedPolicy(result)
+    ? `There is no policy on ${result.trustBase?.ref ?? 'the base ref'}, and this run took only ` +
+      'enabled, stage and enforce from the policy this pull request adds'
+    : `The rules came from ${result.trustBase?.ref ?? 'the base ref'}`;
   return result.proposals.map((proposal) => ({
     id: 'conductor/control-change-proposed',
     message:
       `This pull request proposes a control change that did NOT take effect for this run: ` +
-      `${proposal.line} (${proposal.product}). The rules came from ` +
-      `${result.trustBase?.ref ?? 'the base ref'}; the proposed change decides what runs once ` +
+      `${proposal.line} (${proposal.product}). ${source}; the proposed change decides what runs once ` +
       'it is on the base branch.',
     details: {
       product: proposal.product,
@@ -696,6 +889,37 @@ function proposalNotifications(result: RunResult): Notification[] {
       ref: result.trustBase?.ref ?? null,
     },
   }));
+}
+
+/**
+ * The preview under the proposed rules, one note per preview gate.
+ *
+ * NOTES ONLY, and never a result, a rule, a fingerprint or a run: the
+ * preview decides nothing, so nothing of it may reach the alert list or the
+ * code scanning tab's identity for a finding. The caller appends these only
+ * to a notification list that is non-empty without them, so a preview never
+ * creates the umbrella's run, and executionSuccessful still reads only the
+ * primary gates. A throw here yields no preview notification at all.
+ */
+function previewNotifications(result: RunResult): Notification[] {
+  const preview = result.preview;
+  if (preview === undefined) {
+    return [];
+  }
+  return guardPreview(
+    (): Notification[] =>
+      preview.gates.map((gate) => {
+        const outcome = cleanPreviewLine(gateOutcomeWords(gate));
+        return {
+          id: 'conductor/preview-under-proposed-rules',
+          message:
+            'Preview under the proposed rules, which does not affect the verdict: ' +
+            `${gate.role} (${gate.product}) ${outcome}, ${gate.findings.length} finding(s).`,
+          details: { role: gate.role, product: gate.product, outcome, findings: gate.findings.length },
+        };
+      }),
+    () => []
+  );
 }
 
 /**
@@ -713,6 +937,39 @@ function proposalNotifications(result: RunResult): Notification[] {
  * inventory named sit beside it in the same run and carry the same sentence,
  * so a consumer that reads only results still learns that nothing ran.
  */
+/**
+ * A run of the policy a pull request adds to a base that has none (issue
+ * 101), said once on the umbrella's run.
+ *
+ * WARNING level, between the notes and the refusal's error: this is not a
+ * coverage statement about one gate, it is that NOTHING in this log was
+ * enforced, and a consumer reading only the log has to be able to tell that
+ * from an enforced run. Not an error, because nothing failed. It always
+ * exists on such a run, so the umbrella's run, and with it
+ * `properties.trustBase.proposal`, is always written.
+ */
+function proposalRunNotifications(result: RunResult): Notification[] {
+  if (!ranProposedPolicy(result)) {
+    return [];
+  }
+  const ref = result.trustBase?.ref ?? '';
+  return [
+    {
+      id: 'conductor/proposal-run',
+      level: 'warning',
+      message:
+        `There is no ${POLICY_FILE_NAME} on "${ref}", so NOTHING IN THIS LOG WAS ENFORCED. This run ` +
+        'took enabled, stage and enforce from the policy this pull request adds and every other ' +
+        'setting from the product defaults. Each result is what would be reported once that policy ' +
+        'is on the base branch' +
+        (isProposal(result)
+          ? ', and the run exits 0 whatever they say.'
+          : '. A gate the proposed policy enforces could not run, so the run is could-not-run.'),
+      details: { ref, reason: 'no-policy-on-base', exitCode: result.exitCode },
+    },
+  ];
+}
+
 function trustBaseRefusedNotifications(result: RunResult): Notification[] {
   const refusal = result.trustBase?.refusal;
   if (refusal === undefined || refusal === null) {
@@ -723,7 +980,9 @@ function trustBaseRefusedNotifications(result: RunResult): Notification[] {
       id: 'conductor/trust-base-refused',
       level: 'error',
       message:
-        `conductor refused the trust base "${result.trustBase?.ref ?? ''}", so no gate ran and ` +
+        (result.trustBase?.notGiven === true
+          ? 'this is a pull-request job and no trust base was given, so no rules were read, no gate ran and '
+          : `conductor refused the trust base "${result.trustBase?.ref ?? ''}", so no gate ran and `) +
         `NOTHING WAS CHECKED by this run. ${refusal}`,
       details: { ref: result.trustBase?.ref ?? null, reason: refusal },
     },
@@ -769,17 +1028,15 @@ function programRefusedNotifications(result: RunResult): Notification[] {
 }
 
 /**
- * The gates the umbrella could not put into pull-request mode.
+ * The gates the umbrella did not hand the trust base to.
  *
  * The loud half of the same mode, and by the discriminator below it is a
- * close call that lands on notification: nothing went wrong with the run, and
- * the fact is true of the configuration (an older gate is installed) rather
- * than of this change, so it is identical on every run until somebody
- * upgrades. What it says is how much of the pull-request boundary this run
- * actually had, which is a coverage statement.
- *
- * It is still the most important notification in the log. A gate here read
- * its own control inputs out of the tree under judgment.
+ * close call that lands on notification: nothing went wrong with the run.
+ * What it says is how much of the pull-request boundary this run actually
+ * had, which is a coverage statement. A gate below its pull-request-mode
+ * minimum never lands here: it is could-not-run. What is left is an intent
+ * gate judging a contract imported for this run from the base, and a
+ * product with no pull-request mode at all (none today).
  */
 function trustBaseWithheldNotifications(result: RunResult): Notification[] {
   return result.gates.flatMap((gate) => {
@@ -791,9 +1048,8 @@ function trustBaseWithheldNotifications(result: RunResult): Notification[] {
       {
         id: 'conductor/trust-base-not-passed',
         message:
-          `The ${gate.role} gate (${gate.product}) did NOT run in pull-request mode, so it read ` +
-          `its own control inputs from the tree being judged rather than from ` +
-          `${gate.trustBase?.ref ?? 'the base ref'}. ${withheld}`,
+          `The ${gate.role} gate (${gate.product}) did NOT run in pull-request mode: it was not ` +
+          `handed --trust-base ${gate.trustBase?.ref ?? 'the base ref'}. ${withheld}`,
         details: {
           role: gate.role,
           product: gate.product,
@@ -845,6 +1101,96 @@ function nodeModulesSkippedNotifications(result: RunResult): Notification[] {
 }
 
 /**
+ * A family gate that ran from PATH because the repository's own
+ * node_modules/.bin, where resolution looks first, had no copy of it (issue
+ * 185). ONE PER GATE, unlike node-modules-skipped: it is a statement about
+ * one gate's install, not about the run's mode. A NOTE, by the discriminator
+ * above: the gate ran and nothing went wrong; it says which build ran. No
+ * machine path: the PATH copy's absolute path stays in the job log line.
+ */
+function pathFallbackNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) => {
+    const fallback = gate.pathFallback;
+    if (fallback === undefined) {
+      return [];
+    }
+    const version = gate.productVersion === null ? '' : versionCharacters(gate.productVersion);
+    return [
+      {
+        id: PATH_FALLBACK,
+        message:
+          `The ${gate.role} gate (${gate.product} ${version === '' ? '(version unknown)' : version}) ran from PATH: ` +
+          `it is not in ${fallback.lookedFirst}, where conductor looks first. Resolution and the verdict are unchanged.`,
+        details: {
+          role: gate.role,
+          product: gate.product,
+          lookedFirst: fallback.lookedFirst,
+          source: 'path',
+          version: version === '' ? null : version,
+        },
+      },
+    ];
+  });
+}
+
+/**
+ * A gate whose resolved binary reported a version other than the one the
+ * run was pinned to (the Action's CONDUCTOR_EXPECTED_* variables), from any
+ * location: a node_modules/.bin devDependency, PATH, or a policy command.
+ * A NOTE: it says which build was found, a statement in the same shape as
+ * node-modules-skipped, and the gate's own outcome (a version-skew
+ * could-not-run since 0.13.0) is reported on its own, at its own level.
+ * The path is carried only when it is repository-relative (node_modules);
+ * a PATH binary's absolute machine path stays in the job log line.
+ */
+function versionSkewNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) => {
+    const skew = gate.versionSkew;
+    if (skew === undefined) {
+      return [];
+    }
+    const found = skewFound(skew);
+    return [
+      {
+        id: 'conductor/version-skew',
+        message:
+          `The ${gate.role} gate (${gate.product}) reported version ${found}, but this run expects ` +
+          `${skew.expected} (the version the action pinned); it was resolved from ${skewPlace(skew)}. ` +
+          'Resolution is unchanged; the gate was not run and is could-not-run (version-skew).',
+        details: {
+          role: gate.role,
+          product: gate.product,
+          expected: skew.expected,
+          found,
+          source: skew.source,
+          ...(skew.source === 'node_modules' ? { path: skew.path } : {}),
+        },
+      },
+    ];
+  });
+}
+
+/**
+ * A passthrough option that is a gate's own setting under a name conductor
+ * also uses (gitleaks' `options.timeout`), as notifications. A NOTE: nothing
+ * went wrong, and the gate's own outcome, whatever it was, is reported on its
+ * own. It says which deadline is whose.
+ */
+function gateOwnOptionNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) =>
+    gate.gateOwnOption === undefined
+      ? []
+      : [
+          {
+            id: 'conductor/option-is-gate-own',
+            message: gate.gateOwnOption,
+            details: { role: gate.role, product: gate.product, option: 'timeout' },
+          },
+        ]
+  );
+}
+
+/**
  * The gates the policy file told not to decide anything, as notifications.
  *
  * These are written in TWO places on purpose, and neither one is redundant:
@@ -856,7 +1202,7 @@ function nodeModulesSkippedNotifications(result: RunResult): Notification[] {
  *    an absent property never has to be read as either answer.
  *
  *  - a notification in the umbrella's run, always. The run-level property cannot
- *    carry the case that matters most: a gate that COULD NOT RUN produces
+ *    carry the case that matters most: a gate that NEVER RAN produces
  *    no run of its own, by the rule at the top of this file, so the only
  *    place left to say "and it was not enforced, which is why this log
  *    reports exit 0 with a gate that verified nothing" is the umbrella's
@@ -885,10 +1231,18 @@ function unenforcedNotifications(result: RunResult): Notification[] {
       const blocking = gate.findings.filter(
         (finding) => finding.blocking && finding.product !== UMBRELLA_DRIVER_NAME
       ).length;
+      // Through gateExitBlocks, like every other reader of a non-zero child
+      // exit: under present-on-base: report an osv exit of 1 can be one that
+      // does not block, and saying only "exited 1" there would read as a
+      // block the exit code never had.
+      const exitBlocks = gateExitBlocks(gate);
       const what =
         gate.couldNotRun !== null
           ? `It could not run (${gate.couldNotRun.reason}), and nothing was checked by it.`
-          : `It reported ${blocking} blocking finding(s) and exited ${gate.exitCode ?? -1}.`;
+          : `It reported ${blocking} blocking finding(s) and exited ${gate.exitCode ?? -1}` +
+            (exitBlocks || gate.baseComparison === undefined
+              ? '.'
+              : ', which does not block here: every finding was already on the base branch, under present-on-base: report.');
       return {
         id: 'conductor/gate-not-enforced',
         message:
@@ -900,9 +1254,133 @@ function unenforcedNotifications(result: RunResult): Notification[] {
           enforced: false,
           couldNotRun: gate.couldNotRun === null ? null : gate.couldNotRun.reason,
           blockingFindings: blocking,
+          exitBlocks,
         },
       };
     });
+}
+
+/**
+ * A gate's run facts for its SARIF run, plus the base comparison when one
+ * ran (the vulnerabilities gate on a compared pull-request run): the ref, the
+ * two counts and the base policy's present-on-base value. not-scanned is in
+ * the gate's own run details already.
+ */
+function runDetails(gate: GateOutcome): Record<string, unknown> {
+  const comparison = gate.baseComparison;
+  if (comparison === undefined) {
+    return gate.run.details;
+  }
+  return {
+    ...gate.run.details,
+    'baseline-ref': comparison.ref,
+    introduced: comparison.introduced,
+    'present-on-base': comparison.presentOnBase,
+    'present-on-base-policy': comparison.policy,
+  };
+}
+
+/**
+ * Whether a could-not-run reason means the gate's CHECK was spawned, which
+ * is what earns a gate its own run (the rules at the top of this file).
+ *
+ * Total over CouldNotRunReason, not a set with a default: a reason added to
+ * the union without a decision here is a compile error rather than a gate
+ * silently landing on one side. `true` and `false` are decided by the
+ * reason alone; 'head-exited' means the gate's check ran only when it
+ * exited, which is when the outcome carries an exit code (the
+ * vulnerabilities gate's emptied-lockfile check runs either after a head
+ * scan or, with no lockfile handed, instead of one); 'by-step' is the
+ * timed-out reason, decided by which spawn was stopped.
+ *
+ * NEVER RAN, and why:
+ *  - binary-missing, configured-command-missing: nothing to spawn.
+ *  - spawn-failed: the spawn itself errored, which in practice is a program
+ *    that could not be executed. Erring toward no run is the safe side of
+ *    the rule: a missing run loses tool status the umbrella's result still
+ *    carries, a wrong run puts a tool's name on something it did not do.
+ *  - preparation-failed, history-shallow: decided before any check spawn.
+ *  - trust-base-unverified, gate-program-refused, gate-version-unsupported,
+ *    version-skew, version-unverified: the umbrella declined to run the
+ *    check. At most the version probe ran, and a probe is not the analysis.
+ *
+ * RAN AND FAILED, and why:
+ *  - gate-error: the check exited with a code that is not a verdict, was
+ *    killed by a signal, or exited clean while logging an error.
+ *  - report-missing: the check exited with a verdict and wrote no report.
+ *  - unparseable-output: the check's output could not be read or
+ *    normalized.
+ *  - timed-out at the scan step: the check was started and stopped at its
+ *    limit; at base-check, when the head scan exited first.
+ *  - lockfile-emptied, lockfile-emptied-unverified: when the head scan
+ *    exited, the check ran and its verdict could not be trusted.
+ */
+const CHECK_RAN: Record<CouldNotRunReason, boolean | 'head-exited' | 'by-step'> = {
+  'binary-missing': false,
+  'configured-command-missing': false,
+  'spawn-failed': false,
+  'preparation-failed': false,
+  'history-shallow': false,
+  'trust-base-unverified': false,
+  'gate-program-refused': false,
+  'gate-version-unsupported': false,
+  'version-skew': false,
+  'version-unverified': false,
+  'gate-error': true,
+  'report-missing': true,
+  'unparseable-output': true,
+  'timed-out': 'by-step',
+  'lockfile-emptied': 'head-exited',
+  'lockfile-emptied-unverified': 'head-exited',
+};
+
+/**
+ * Whether this gate's check ran, so whether it gets a run of its own.
+ * True for a gate that completed. Exported so the table above can be tested
+ * directly.
+ */
+export function gateCheckRan(gate: Pick<GateOutcome, 'couldNotRun' | 'exitCode'>): boolean {
+  const couldNotRun = gate.couldNotRun;
+  if (couldNotRun === null) {
+    return true;
+  }
+  // A reason from outside the union (a hand-built outcome, a newer runner)
+  // reads as never ran, the side of the rule that claims nothing.
+  const decision = CHECK_RAN[couldNotRun.reason] ?? false;
+  if (decision === 'head-exited') {
+    return gate.exitCode !== null;
+  }
+  if (decision === 'by-step') {
+    const step = couldNotRun.timedOut?.step;
+    return step === 'scan' || (step === 'base-check' && gate.exitCode !== null);
+  }
+  return decision;
+}
+
+/** The reason a gate that ran did not complete, on that gate's own run. */
+function didNotCompleteNotifications(gate: GateOutcome): Notification[] {
+  const couldNotRun = gate.couldNotRun;
+  if (couldNotRun === null) {
+    return [];
+  }
+  return [
+    {
+      id: GATE_DID_NOT_COMPLETE,
+      level: 'error',
+      message:
+        `${gate.product} ran and did not complete (${couldNotRun.reason}), so nothing was verified ` +
+        `by this run: ${couldNotRun.detail}` +
+        (couldNotRun.gateSaid === undefined ? '' : ` The gate said: "${couldNotRun.gateSaid}"`),
+      details: {
+        role: gate.role,
+        product: gate.product,
+        reason: couldNotRun.reason,
+        exitCode: gate.exitCode,
+        ...(couldNotRun.timedOut === undefined ? {} : { timedOut: couldNotRun.timedOut }),
+        ...(couldNotRun.gateSaid === undefined ? {} : { gateSaid: couldNotRun.gateSaid }),
+      },
+    },
+  ];
 }
 
 /**
@@ -917,9 +1395,11 @@ export function renderSarif(result: RunResult, umbrellaVersion: string): string 
 
   for (const gate of result.gates) {
     const own = gate.findings.filter((finding) => finding.product === gate.product);
-    // A gate that could not run produced no tool output; the only findings
-    // about it belong to the umbrella, and they go in the umbrella's run.
-    if (gate.couldNotRun !== null && own.length === 0) {
+    // A gate that never ran did nothing a run could describe; the only
+    // findings about it belong to the umbrella, and they go in the umbrella's
+    // run. A gate that ran and failed keeps its run (gateCheckRan). Own
+    // findings always earn one, as they did before.
+    if (!gateCheckRan(gate) && own.length === 0) {
       continue;
     }
     // The stage sits beside the enforcement flag because the two answer the
@@ -939,7 +1419,28 @@ export function renderSarif(result: RunResult, umbrellaVersion: string): string 
         ...(gate.intent === undefined
           ? {}
           : { contractSource: gate.intent.contractSource, baseRef: gate.intent.baseRef }),
-      })
+        // What 0.10.0 would have chosen, when the branch-name convention now
+        // chooses a different spec. Reporting only, for one minor release.
+        ...(gate.intent?.contractSource.kind === 'imported' &&
+        gate.intent.contractSource.match !== undefined &&
+        gate.intent.contractSource.match.legacy !== null
+          ? { legacySelection: gate.intent.contractSource.match.legacy }
+          : {}),
+        // The gate's own run facts (issue #72: the lockfiles the umbrella
+        // handed osv-scanner, and dep-guard's online-lookup reporting), the
+        // same bag the text report renders as scalars. Carried verbatim and
+        // only when there is something in it, so a gate that reports none of
+        // this keeps the properties shape it had before.
+        ...(Object.keys(runDetails(gate)).length === 0 ? {} : { details: runDetails(gate) }),
+        // The ecosystems the vulnerabilities gate's verdict does not cover,
+        // each with why, as the gate's line in the text report ends with
+        // them. Only on a partial run: a fully covered gate keeps the shape
+        // it had. Reporting only, like every other property here.
+        ...(gate.notCovered === undefined || gate.notCovered.length === 0 ? {} : { notCovered: gate.notCovered }),
+      }, {
+        executionSuccessful: gate.couldNotRun === null,
+        notifications: didNotCompleteNotifications(gate),
+      }, ranProposedPolicy(result))
     );
   }
 
@@ -960,15 +1461,27 @@ export function renderSarif(result: RunResult, umbrellaVersion: string): string 
   const notifications = [
     ...deferredNotifications(result),
     ...excludedNotifications(result),
-    ...skippedNotifications(result),
+    ...treeUnchangedNotifications(result),
+    ...skippedNotifications(result), ...emptyChangeSetNotifications(result), ...nothingToScanNotifications(result), ...baseMovedNotifications(result),
     ...unenforcedNotifications(result),
     ...legacyStateDirNotifications(result),
+    ...weakMatchNotifications(result),
     ...trustBaseRefusedNotifications(result),
+    ...proposalRunNotifications(result),
     ...programRefusedNotifications(result),
     ...proposalNotifications(result),
     ...trustBaseWithheldNotifications(result),
     ...nodeModulesSkippedNotifications(result),
+    ...pathFallbackNotifications(result),
+    ...versionSkewNotifications(result),
+    ...intentWarningNotifications(result),
+    ...gateOwnOptionNotifications(result),
   ];
+  // Only onto a list that is already non-empty: the preview never earns the
+  // umbrella's run on its own.
+  if (notifications.length > 0) {
+    notifications.push(...previewNotifications(result));
+  }
 
   // Notifications earn the run on their own. Before this, the umbrella run
   // existed only when it had findings and a deferred gate was one; without
@@ -997,7 +1510,9 @@ export function renderSarif(result: RunResult, umbrellaVersion: string): string 
         // fact about the whole run: every gate that could take the flag was
         // handed this same ref. A consumer reading only the log can then tell
         // a pull-request run from an ordinary one without parsing sentences.
-        result.trustBase === null ? undefined : { trustBase: result.trustBase },
+        result.trustBase === null
+          ? undefined
+          : { trustBase: sarifTrustBase(result.trustBase) },
         {
           // A claim about whether the analysis completed, taken from the
           // gates rather than from the exit code: an unenforced gate that
@@ -1012,10 +1527,77 @@ export function renderSarif(result: RunResult, umbrellaVersion: string): string 
             (result.trustBase?.refusal ?? null) === null &&
             result.gates.every((gate) => gate.couldNotRun === null),
           notifications,
-        }
+        },
+        ranProposedPolicy(result)
       )
     );
   }
 
   return JSON.stringify({ $schema: SARIF_SCHEMA, version: '2.1.0', runs }, null, 2);
+}
+
+/**
+ * The base branch moved past the merge ref, as a notification: what this run
+ * was judged against is a statement about the run. The same sentence as the
+ * text report.
+ */
+function baseMovedNotifications(result: RunResult): Notification[] {
+  return baseMovedSentences(result).map((message) => ({
+    id: 'conductor/base-moved',
+    message,
+    details: { ref: result.trustBase?.ref ?? null, baseTip: result.trustBase?.baseTip ?? null },
+  }));
+}
+
+/**
+ * An intent gate that ran with a contract on no changed paths, as a notification:
+ * how much a run covered, by the rule at skippedNotifications. In the gate's own
+ * namespace, like its no-contract skip, with the words of the verdict sentence. A
+ * gate with no contract is left to that skip, which already says it checked nothing.
+ */
+function emptyChangeSetNotifications(result: RunResult): Notification[] {
+  return result.gates
+    .filter((gate) => intentEmptyChangeSet(gate) && !intentCheckedNothing(gate))
+    .map((gate) => ({
+      id: `${gate.product}/empty-change-set`,
+      message: `${intentNothingWording(gate)}.`,
+      details: { role: gate.role, product: gate.product, reason: 'empty-change-set' },
+    }));
+}
+
+/**
+ * The gate diagnostics the log carries as a notification, never a result:
+ * nothing to scan (no lockfile), and nothing scanned (dep-guard or
+ * vault-guard on an empty staged set, or vault-guard reporting 0 files).
+ */
+const NOTHING_TO_SCAN = 'conductor/nothing-to-scan';
+const NOTHING_SCANNED = 'conductor/nothing-scanned';
+const COVERAGE_NOTES: ReadonlySet<string> = new Set([NOTHING_TO_SCAN, NOTHING_SCANNED]);
+
+/**
+ * A gate with nothing to scan, as a notification.
+ *
+ * True on every run until somebody adds a lockfile, so by the rule at
+ * skippedNotifications it says how much a run covered and is not a result. The
+ * sentence is the gate's diagnostic, unchanged, which the text report prints too.
+ * The nothing-scanned note (an empty staged set, or 0 files reported) is the
+ * same kind of statement and is carried the same way, with its reason.
+ */
+function nothingToScanNotifications(result: RunResult): Notification[] {
+  return result.gates.flatMap((gate) =>
+    gate.diagnostics
+      .filter((diagnostic) => COVERAGE_NOTES.has(diagnostic.code))
+      .map((diagnostic) => ({
+        id: diagnostic.code,
+        message: diagnostic.message,
+        details: {
+          role: gate.role,
+          product: gate.product,
+          // Why, as one of two fixed words, on a nothing-scanned note only.
+          ...(diagnostic.code === NOTHING_SCANNED && gate.nothingScanned !== undefined
+            ? { reason: gate.nothingScanned }
+            : {}),
+        },
+      }))
+  );
 }

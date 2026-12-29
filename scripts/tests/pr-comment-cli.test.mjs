@@ -45,11 +45,27 @@ describe('parseArgs', () => {
       pr: '42',
       repo: 'acme/widgets',
       marker: undefined,
+      shallowMerge: false,
     });
   });
 
   it('leaves missing flags null rather than throwing', () => {
-    expect(parseArgs([])).toEqual({ report: null, pr: null, repo: null, marker: undefined });
+    expect(parseArgs([])).toEqual({ report: null, pr: null, repo: null, marker: undefined, shallowMerge: false });
+  });
+
+  it('reads --commit and --merge-of, the commit ids the summary line names', () => {
+    const opts = parseArgs(['--commit', 'a'.repeat(40), '--merge-of', 'b'.repeat(40)]);
+    expect([opts.commit, opts.mergeOf]).toEqual(['a'.repeat(40), 'b'.repeat(40)]);
+    expect(parseArgs([]).commit).toBeUndefined();
+  });
+
+  it('reads --shallow-merge, a flag with no value', () => {
+    expect(parseArgs(['--shallow-merge', '--commit', 'a'.repeat(40)])).toMatchObject({ shallowMerge: true, commit: 'a'.repeat(40) });
+  });
+
+  it('reads --gh, the absolute path the action resolved before installing anything', () => {
+    expect(parseArgs(['--gh', '/opt/tools/gh']).gh).toBe('/opt/tools/gh');
+    expect(parseArgs([]).gh).toBeUndefined();
   });
 });
 
@@ -140,6 +156,25 @@ describe('the pr-comment CLI', () => {
     expect(body).toContain('conductor: clean, nothing blocked. 2 gate(s) ran.');
   });
 
+  it('posts the summary above today\'s body, from the same code the step summary uses', async () => {
+    const { buildSummary } = await import('../lib/summary.mjs');
+    const dir = tempDir();
+    const { bin, record } = ghShim(dir);
+    const reportFile = path.join(dir, 'conductor.txt');
+    const text = readFileSync(path.join(path.dirname(SCRIPT), 'tests', 'fixtures', 'summary', 'demo-pr-8.txt'), 'utf8');
+    writeFileSync(reportFile, text);
+    const commit = '4f769cb0'.padEnd(40, '1');
+    const run = runCli(['--report', reportFile, '--pr', '42', '--repo', 'acme/widgets', '--commit', commit], { bin });
+    expect(run.status).toBe(0);
+    const body = readFileSync(readArgv(record)[1][3].slice('body=@'.length), 'utf8');
+    const lines = body.split('\n');
+    expect(lines[0]).toBe('<!-- conductor-report: pr-comment -->');
+    const summary = buildSummary(text, { commit }).lines;
+    expect(lines.slice(1, 1 + summary.length)).toEqual(summary);
+    expect(lines[1]).toBe('### Conductor: blocked, 2 blocking findings in 2 of 5 enforced gates');
+    expect(body).toContain('\n### Conductor report\n\nconductor verdict: blocked (2)\n');
+  });
+
   it('posts an honest note rather than an empty comment when the report is blank', () => {
     // An empty report is how the 2026-09-22 incident reached the pull
     // request: the step's render run had failed, nothing was written, and
@@ -206,6 +241,33 @@ describe('the pr-comment CLI', () => {
     expect(run.stdout).toMatch(/::warning::/);
     expect(run.stdout.toLowerCase()).toMatch(/could not post/);
     expect(run.stdout.toLowerCase()).toMatch(/fork/);
+  });
+
+  it('runs the gh named by --gh, never a gh found on PATH', () => {
+    // The action hands the poster an absolute gh resolved before the gate
+    // packages were installed, so a package that failed the signature audit
+    // but linked a bin named gh can never be the one run with the token.
+    const dir = tempDir();
+    const { bin: trustedBin, record } = ghShim(path.join(dir, 'trusted'));
+    const hijackBin = path.join(dir, 'hijack-bin');
+    mkdirSync(hijackBin, { recursive: true });
+    const hijackMarker = path.join(dir, 'hijacked');
+    writeFileSync(
+      path.join(hijackBin, 'gh'),
+      `#!/bin/sh\nprintf 'ran\\n' >> ${JSON.stringify(hijackMarker)}\nexit 0\n`,
+    );
+    chmodSync(path.join(hijackBin, 'gh'), 0o755);
+    const reportFile = path.join(dir, 'conductor.txt');
+    writeFileSync(reportFile, 'conductor: clean, nothing blocked.');
+
+    const run = runCli(
+      ['--report', reportFile, '--pr', '42', '--repo', 'acme/widgets', '--gh', path.join(trustedBin, 'gh')],
+      { bin: hijackBin },
+    );
+
+    expect(run.status).toBe(0);
+    expect(readArgv(record)).toHaveLength(2);
+    expect(() => readFileSync(hijackMarker, 'utf8')).toThrow();
   });
 
   it('warns and exits 0 rather than failing when required flags are missing', () => {

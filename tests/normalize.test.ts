@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import {
   GATE_STATE_REASON_KINDS,
   classifyGateStateReason,
+  cvssToSeverity,
   normalizeDepGuard,
+  normalizeGitleaks,
   normalizeIntentGuard,
   normalizeMissingGate,
+  normalizeOsvScanner,
   normalizeVaultGuard,
 } from '../src/normalize.js';
+import { NormalizeError } from '../src/envelope.js';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -24,6 +28,10 @@ const VAULT_GUARD_BLOCKING = fixture('vault-guard-1.4.2-blocking.json');
 const VAULT_GUARD_CLEAN = fixture('vault-guard-1.4.2-clean.json');
 const INTENT_GUARD_BUDGET = fixture('intent-guard-1.2.0-budget-blocking.json');
 const INTENT_GUARD_DRIFT = fixture('intent-guard-1.2.0-drift.json');
+const INTENT_GUARD_ADVISORY_CAPPED = fixture('intent-guard-1.7.0-check-advisory-capped.json');
+const INTENT_GUARD_UNCAPPED_CONSTRAINT_BLOCKING = fixture(
+  'intent-guard-1.7.0-check-uncapped-constraint-blocking.json'
+);
 
 describe('dep-guard 0.2.0 normalization', () => {
   const result = normalizeDepGuard(DEP_GUARD_BLOCKING, '0.2.0');
@@ -129,6 +137,133 @@ describe('dep-guard 0.2.0 normalization', () => {
 
   it('refuses output that is not the shape it knows', () => {
     expect(() => normalizeDepGuard({ nope: true }, '0.2.0')).toThrow(/dep-guard/);
+  });
+});
+
+describe('dep-guard online reporting (issue #72, fix round)', () => {
+  it('prints dep-guard\'s own enabled claim, true, even when the umbrella never passed --online', () => {
+    // dep-guard also turns online checks on from "online": true in its own
+    // config, with no flag at all. If the umbrella asserted "online false"
+    // from the missing flag here, that would be a stated fact contradicted
+    // by dep-guard's own JSON on the very next line.
+    const withOnline = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as { run: Record<string, unknown> };
+    withOnline.run.online = { enabled: true };
+    const out = normalizeDepGuard(withOnline, '0.2.0', false);
+    expect(out.run.details.online).toBe(true);
+    expect(out.run.details['online-flag']).toBeUndefined();
+  });
+
+  it('prints dep-guard\'s own enabled claim, false, even when the umbrella did pass --online', () => {
+    // dep-guard's own statement about what it actually did wins over the
+    // umbrella's statement about what it asked for.
+    const withOnline = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as { run: Record<string, unknown> };
+    withOnline.run.online = { enabled: false };
+    const out = normalizeDepGuard(withOnline, '0.2.0', true);
+    expect(out.run.details.online).toBe(false);
+    expect(out.run.details['online-flag']).toBeUndefined();
+  });
+
+  it('prints the flag as a flag, never as "online false", when there is no online object to read', () => {
+    const noFlag = normalizeDepGuard(DEP_GUARD_CLEAN, '0.2.0', false);
+    expect(noFlag.run.details['online-flag']).toBe('not passed');
+    expect(noFlag.run.details.online).toBeUndefined();
+
+    const withFlag = normalizeDepGuard(DEP_GUARD_CLEAN, '0.2.0', true);
+    expect(withFlag.run.details['online-flag']).toBe('passed');
+    expect(withFlag.run.details.online).toBeUndefined();
+  });
+
+  it('defaults to the not-passed flag wording when the caller says nothing, for every existing call site', () => {
+    expect(normalizeDepGuard(DEP_GUARD_CLEAN, '0.2.0').run.details['online-flag']).toBe('not passed');
+  });
+
+  it('reads lookup and skipped counts from a well-formed online object', () => {
+    const withOnline = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as { run: Record<string, unknown> };
+    withOnline.run.online = { enabled: true, lookupsAttempted: 5, lookupsSkippedByDeadline: 2 };
+    const out = normalizeDepGuard(withOnline, '0.2.0', true);
+    expect(out.run.details.online).toBe(true);
+    expect(out.run.details.lookups).toBe(5);
+    expect(out.run.details['skipped-by-deadline']).toBe(2);
+  });
+
+  it('surfaces an older dep-guard\'s own online-deadline-exceeded diagnostic, with no online object present', () => {
+    const oldStyle = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as {
+      run: { diagnostics: Array<{ code: string; message: string }> };
+    };
+    oldStyle.run.diagnostics = [
+      {
+        code: 'online-deadline-exceeded',
+        message:
+          'publish-age: the per-run online budget (20000ms) was spent before 3 lookup(s) could run; ' +
+          'those findings kept their offline result',
+      },
+    ];
+    const out = normalizeDepGuard(oldStyle, '0.2.0', true);
+    expect(out.run.details['online-flag']).toBe('passed');
+    expect(out.run.details.lookups).toBeUndefined();
+    expect(out.run.diagnostics.map((d) => d.code)).toContain('online-deadline-exceeded');
+    expect(
+      out.run.diagnostics.find((d) => d.code === 'online-deadline-exceeded')?.message
+    ).toMatch(/budget/);
+  });
+
+  it('never mints a second note about the same cut-short event: dep-guard\'s own diagnostic is the only one', () => {
+    // A dep-guard carrying the new online object still raises its own
+    // online-deadline-exceeded diagnostic when the budget runs out, so if
+    // the umbrella ALSO synthesized one, a single cut-short event would
+    // print twice. Only dep-guard's own note survives.
+    const raw = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as {
+      run: Record<string, unknown> & { diagnostics: Array<{ code: string; message: string }> };
+    };
+    raw.run.online = {
+      enabled: true,
+      lookupsAttempted: 5,
+      lookupsSkippedByDeadline: 2,
+      // Present in the raw payload, exactly as a real dep-guard's would be
+      // when its own diagnostic below fires, even though the umbrella no
+      // longer reads this field: a synthesis reintroduced here would still
+      // trigger on it and duplicate dep-guard's own note.
+      deadlineExceeded: true,
+    };
+    raw.run.diagnostics = [
+      {
+        code: 'online-deadline-exceeded',
+        message:
+          'publish-age: the per-run online budget (20000ms) was spent before 2 lookup(s) could run; ' +
+          'those findings kept their offline result',
+      },
+    ];
+    const out = normalizeDepGuard(raw, '0.2.0', true);
+    expect(out.run.diagnostics).toEqual([
+      {
+        code: 'online-deadline-exceeded',
+        message:
+          'publish-age: the per-run online budget (20000ms) was spent before 2 lookup(s) could run; ' +
+          'those findings kept their offline result',
+      },
+    ]);
+  });
+
+  it('ignores a malformed online object rather than failing the gate, and prints the flag-derived part only', () => {
+    // enabled is valid here, but lookupsAttempted is not: the whole object
+    // is untrustworthy once one of its claims is suspect, so this falls all
+    // the way back to the flag wording, never partway to "online true".
+    const malformed = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as { run: Record<string, unknown> };
+    malformed.run.online = { enabled: true, lookupsAttempted: 'five', lookupsSkippedByDeadline: 2 };
+    expect(() => normalizeDepGuard(malformed, '0.2.0', true)).not.toThrow();
+    const out = normalizeDepGuard(malformed, '0.2.0', true);
+    expect(out.run.details['online-flag']).toBe('passed');
+    expect(out.run.details.online).toBeUndefined();
+    expect(out.run.details.lookups).toBeUndefined();
+    expect(out.run.details['skipped-by-deadline']).toBeUndefined();
+  });
+
+  it('ignores a malformed enabled field the same way as any other malformed field', () => {
+    const malformed = JSON.parse(JSON.stringify(DEP_GUARD_CLEAN)) as { run: Record<string, unknown> };
+    malformed.run.online = { enabled: 'yes' };
+    const out = normalizeDepGuard(malformed, '0.2.0', false);
+    expect(out.run.details['online-flag']).toBe('not passed');
+    expect(out.run.details.online).toBeUndefined();
   });
 });
 
@@ -290,6 +425,139 @@ describe('intent-guard 1.2.0 normalization', () => {
     });
   });
 
+  // Issue #34: intent-guard 1.6.0 caps a constraint finding at advisory when
+  // its source is a prose rules file (CLAUDE.md, AGENTS.md, GEMINI.md,
+  // cursor rules). Such a finding never raises constraint_violation,
+  // criticalViolated, or the gate's own exit code, but finding_details
+  // carries no field saying so: `strength` is "strong" for a capped prose
+  // match exactly like an uncapped one. The fixture below is a real capture
+  // (tests/fixtures/README.md) of a run that blocks purely on scope creep
+  // (soft_block, 71/100) while also carrying a strong, prose-sourced
+  // constraint match the gate itself marks advisory with the literal
+  // "advisory " message prefix -- the only surviving signal.
+  describe('intent-guard advisory-capped constraint findings (issue 34)', () => {
+    const result = normalizeIntentGuard(INTENT_GUARD_ADVISORY_CAPPED, '1.7.0');
+    const driftFindings = result.findings.filter((finding) =>
+      finding.ruleId.startsWith('intent-guard/drift.')
+    );
+
+    it('never marks the advisory-capped constraint finding blocking, even though the run blocks', () => {
+      const capped = driftFindings.find(
+        (finding) => finding.ruleId === 'intent-guard/drift.constraint_violation'
+      );
+      expect(capped?.message).toMatch(/^advisory /);
+      expect(capped?.blocking).toBe(false);
+    });
+
+    it('gives the capped finding a lower severity than the run-level action would imply', () => {
+      const capped = driftFindings.find(
+        (finding) => finding.ruleId === 'intent-guard/drift.constraint_violation'
+      );
+      // drift.action is soft_block, which would otherwise map to 'high'
+      // (DRIFT_SEVERITY.soft_block). The cap means this finding never drove
+      // that action, so it must not inherit its severity either.
+      expect(capped?.severity).toBe('low');
+      expect(capped?.severityIsDerived).toBe(true);
+    });
+
+    it('still blocks on the uncapped scope_creep finding that actually drove the soft_block', () => {
+      const scopeCreep = driftFindings.find(
+        (finding) => finding.ruleId === 'intent-guard/drift.scope_creep'
+      );
+      expect(scopeCreep?.message).not.toMatch(/^advisory /);
+      expect(scopeCreep?.blocking).toBe(true);
+      expect(scopeCreep?.severity).toBe('high');
+    });
+  });
+
+  // The gap a reviewer named: every uncapped finding tested above was
+  // scope_creep. A constraint_violation finding specifically needs its own
+  // coverage, because that is the category the cap applies to -- a
+  // regression that made EVERY constraint_violation finding non-blocking,
+  // capped or not, would still pass every test above.
+  it('still blocks on an uncapped constraint_violation finding in a run that blocks (source: user-stated)', () => {
+    const result = normalizeIntentGuard(INTENT_GUARD_UNCAPPED_CONSTRAINT_BLOCKING, '1.7.0');
+    const constraintFinding = result.findings.find(
+      (finding) => finding.ruleId === 'intent-guard/drift.constraint_violation'
+    );
+    expect(constraintFinding?.message).not.toMatch(/^advisory /);
+    expect(constraintFinding?.blocking).toBe(true);
+    expect(constraintFinding?.severity).toBe('high');
+  });
+
+  // The cap detection is a literal, case-sensitive, start-anchored prefix
+  // match, not a substring or case-insensitive one. These two constructed
+  // cases exercise real intent-guard shapes (a genuine finding_details
+  // entry, just with a message intent-guard itself would never produce)
+  // rather than a captured fixture, because the point is to pin the
+  // matcher's own strictness: a message.includes() mutation would pass the
+  // first, and a toLowerCase() mutation would pass the second.
+  describe('the advisory-cap match is case-sensitive and anchored to the start of the message', () => {
+    function constraintFinding(message: string): unknown {
+      return {
+        status: 'blocked',
+        exitCode: 1,
+        reasons: ['Drift soft_block (score 71/100). Resolve drift or log an acknowledged pivot before continuing.'],
+        contractFound: true,
+        contractFrozen: true,
+        drift: {
+          overall: 71,
+          action: 'soft_block',
+          categories: { scope_creep: 0, constraint_violation: 90, ac_divergence: 0, undocumented_pivot: 0 },
+          findings: [message],
+          finding_details: [
+            {
+              fingerprint: 'f'.repeat(64),
+              category: 'constraint_violation',
+              rule_id: 'constraint_violation:test rule',
+              message,
+              matched: ['test'],
+              strength: 'strong',
+            },
+          ],
+        },
+      };
+    }
+
+    it('stays blocking when "advisory " appears mid-message rather than as a prefix', () => {
+      const result = normalizeIntentGuard(
+        constraintFinding('critical constraint at risk, advisory only in spirit: "test rule"'),
+        '1.7.0'
+      );
+      const finding = result.findings.find(
+        (f) => f.ruleId === 'intent-guard/drift.constraint_violation'
+      );
+      expect(finding?.blocking).toBe(true);
+      expect(finding?.severity).toBe('high');
+    });
+
+    it('stays blocking when the message is capitalised "Advisory " rather than lowercase', () => {
+      const result = normalizeIntentGuard(
+        constraintFinding('Advisory critical constraint at risk: "test rule"'),
+        '1.7.0'
+      );
+      const finding = result.findings.find(
+        (f) => f.ruleId === 'intent-guard/drift.constraint_violation'
+      );
+      expect(finding?.blocking).toBe(true);
+      expect(finding?.severity).toBe('high');
+    });
+  });
+
+  it('leaves older intent-guard JSON with no advisory-capped finding unchanged', () => {
+    // INTENT_GUARD_DRIFT predates the advisory cap (intent-guard 1.2.0): its
+    // one drift finding's message never starts with "advisory ", so the new
+    // cap detection must not fire and the existing action-derived severity
+    // and blocking rules keep applying exactly as before.
+    const drift = normalizeIntentGuard(INTENT_GUARD_DRIFT, '1.2.0');
+    const driftFinding = drift.findings.find((finding) =>
+      finding.ruleId.startsWith('intent-guard/drift.')
+    );
+    expect(driftFinding?.message).not.toMatch(/^advisory /);
+    expect(driftFinding?.severity).toBe('info');
+    expect(driftFinding?.blocking).toBe(false);
+  });
+
   // intent-guard's checkGate pushes gate-state reasons (no contract, an
   // unfrozen contract, an unreadable one) into the SAME reasons array as
   // budget and drift reasons. The old rule only raised a synthetic finding
@@ -439,6 +707,72 @@ describe('intent-guard 1.2.0 normalization', () => {
   });
 });
 
+/**
+ * intent-guard 1.7.0's own advance notice, read from `warnings`.
+ *
+ * A frozen contract's protected_paths or allowed_paths entry can carry a
+ * shape no git path can ever match (a leading slash, an empty path
+ * segment). 1.7.0 warns about it rather than blocking, and says so will
+ * change in 2.0.0. This is reporting, never a finding: it must never gain a
+ * severity, a fingerprint, or a blocking flag, and it must never turn a
+ * shape an older or newer intent-guard did not send correctly into a
+ * could-not-run for the gate.
+ */
+describe('intent-guard 1.7.0 warnings', () => {
+  const INTENT_GUARD_WARNINGS = fixture('intent-guard-1.7.0-check-warnings.json');
+
+  it('turns each warning string into a note on the intent line, never a finding', () => {
+    const result = normalizeIntentGuard(INTENT_GUARD_WARNINGS, '1.7.0');
+    expect(result.findings).toEqual([]);
+    expect(result.run.diagnostics).toEqual([
+      {
+        code: 'intent-guard/warning',
+        message:
+          "Budget protected_paths entry '/etc/widget.conf' is invalid: must not start with " +
+          "'/' (paths are matched git-relative; a leading slash can never match). This will " +
+          'block check and report starting in 2.0.0; edit the contract and run intent-guard ' +
+          'freeze again before then.',
+      },
+      {
+        code: 'intent-guard/warning',
+        message:
+          "Budget allowed_paths entry 'src/widget//export.ts' is invalid: must not contain " +
+          'an empty path segment (consecutive \'/\'). This will block check and report ' +
+          'starting in 2.0.0; edit the contract and run intent-guard freeze again before then.',
+      },
+    ]);
+  });
+
+  it('keeps both warnings out of findings entirely: zero findings, two diagnostics', () => {
+    // A mutation that pushed a warning into `findings` too (blocking or not)
+    // would leave findings.length at 0 under the old assertion here, which
+    // only checked that no PRESENT finding was blocking; it never checked
+    // that a finding could not be present at all. This checks both counts
+    // directly, so either direction of that mutation goes red.
+    const result = normalizeIntentGuard(INTENT_GUARD_WARNINGS, '1.7.0');
+    expect(result.findings).toHaveLength(0);
+    expect(result.run.diagnostics).toHaveLength(2);
+  });
+
+  it('reads as none, not an error, on an intent-guard old enough to have never sent warnings', () => {
+    // 1.2.1 and earlier never sent a `warnings` field at all; absence is the
+    // ordinary case and must stay silent exactly like it always has.
+    const result = normalizeIntentGuard(fixture('intent-guard-1.2.1-check-passing.json'), '1.2.1');
+    expect(result.run.diagnostics).toEqual([]);
+  });
+
+  it('ignores a malformed warnings value rather than treating it as could-not-run', () => {
+    const notAnArray = { ...(INTENT_GUARD_WARNINGS as object), warnings: 'not-an-array' };
+    const notAllStrings = { ...(INTENT_GUARD_WARNINGS as object), warnings: ['fine', 42] };
+
+    expect(() => normalizeIntentGuard(notAnArray, '1.7.0')).not.toThrow();
+    expect(normalizeIntentGuard(notAnArray, '1.7.0').run.diagnostics).toEqual([]);
+
+    expect(() => normalizeIntentGuard(notAllStrings, '1.7.0')).not.toThrow();
+    expect(normalizeIntentGuard(notAllStrings, '1.7.0').run.diagnostics).toEqual([]);
+  });
+});
+
 describe('the umbrella own missing-gate finding', () => {
   const finding = normalizeMissingGate('dependencies', 'dep-guard', ['dep-guard']);
 
@@ -450,6 +784,18 @@ describe('the umbrella own missing-gate finding', () => {
 
   it('has no subject, because a missing binary is not somewhere in the tree', () => {
     expect(finding.subject).toEqual({ kind: 'none' });
+  });
+
+  it('names the scoped package to install, never a bare unscoped name (C4)', () => {
+    for (const product of ['dep-guard', 'vault-guard', 'intent-guard'] as const) {
+      const message = normalizeMissingGate('dependencies', product, [product]).message;
+      expect(message).toContain(`@vaultcompass/${product}`);
+      expect(message).not.toMatch(/Install it[.,]/);
+    }
+    // The external tools are not npm packages of this family.
+    const external = normalizeMissingGate('secrets-history', 'gitleaks', ['gitleaks']).message;
+    expect(external).not.toContain('@vaultcompass/gitleaks');
+    expect(external).toMatch(/Install gitleaks/);
   });
 
   it('names every binary it looked for', () => {
@@ -758,5 +1104,423 @@ describe("intent-guard's pull-request-mode refusals", () => {
         '1.4.0'
       )
     ).toThrow(/trustBase\.proposals\[0\] should be a string/);
+  });
+});
+
+describe('gitleaks 8.30.1 normalization', () => {
+  const blocking = fixture('gitleaks-8.30.1-history-blocking.json');
+  const clean = fixture('gitleaks-8.30.1-history-clean.json');
+  // The planted token's first twelve characters, recorded in
+  // tests/fixtures/README.md. The report is redacted, and the normalizer must
+  // never carry Secret, Match or Line even when a report is not.
+  const PLANTED_PREFIX = 'dp.pt.q7ZkR2';
+
+  it('turns each report entry into a high, blocking finding at the leaked line with the rule as the id', () => {
+    const out = normalizeGitleaks(blocking, '8.30.1', true);
+    expect(out.findings.length).toBe((blocking as unknown[]).length);
+    const f = out.findings[0]!;
+    expect(f.product).toBe('gitleaks');
+    expect(f.productVersion).toBe('8.30.1');
+    expect(f.ruleId).toBe('gitleaks/doppler-api-token');
+    expect(f.severity).toBe('high');
+    expect(f.severityIsDerived).toBe(true);
+    expect(f.blocking).toBe(true);
+    expect(f.subject).toEqual({ kind: 'location', file: 'config.json', line: 3, column: 22, endColumn: 70 });
+    expect(f.fingerprint).toEqual({
+      value: (blocking as Array<{ Fingerprint: string }>)[0]!.Fingerprint,
+      scope: 'gitleaks',
+      stability: 'stable',
+    });
+    expect(f.details.commit).toBe((blocking as Array<{ Commit: string }>)[0]!.Commit);
+    expect(JSON.stringify(f)).not.toContain(PLANTED_PREFIX);
+    expect(JSON.stringify(f)).not.toContain('REDACTED');
+  });
+
+  it('never carries the matched text, even from an unredacted report', () => {
+    const unredacted = (blocking as Array<Record<string, unknown>>).map((entry) => ({
+      ...entry,
+      Secret: `${PLANTED_PREFIX}xxxx`,
+      Match: `token: ${PLANTED_PREFIX}xxxx`,
+      Line: `"doppler_token": "${PLANTED_PREFIX}xxxx"`,
+    }));
+    const out = normalizeGitleaks(unredacted, '8.30.1', true);
+    expect(JSON.stringify(out)).not.toContain(PLANTED_PREFIX);
+  });
+
+  it('carries the commit and date but never the author or the email', () => {
+    const f = normalizeGitleaks(blocking, '8.30.1', true).findings[0]!;
+    expect(f.details.commit).toBeDefined();
+    expect(f.details.date).toBeDefined();
+    expect(f.details.author).toBeUndefined();
+    expect(JSON.stringify(f)).not.toContain('fixture@example.invalid');
+    expect(JSON.stringify(f)).not.toContain('"Fixture"');
+  });
+
+  it('collapses the same leak seen in two commits into one finding, keeping the earliest and naming the other', () => {
+    // --diff-merges=first-parent shows a pull request's change twice: in its
+    // own commit and in the merge's first-parent diff.
+    const original = (blocking as Array<Record<string, unknown>>)[0]!;
+    const merge = { ...original, Commit: 'b'.repeat(40), Date: '2099-01-01T00:00:00Z', Fingerprint: `${'b'.repeat(40)}:config.json:doppler-api-token:3` };
+    for (const report of [[original, merge], [merge, original]]) {
+      const out = normalizeGitleaks(report, '8.30.1', true);
+      expect(out.findings).toHaveLength(1);
+      expect(out.findings[0]!.details.commit).toBe(original.Commit);
+      expect(out.findings[0]!.details.alsoIn).toEqual(['b'.repeat(40)]);
+      expect(out.findings[0]!.fingerprint?.value).toBe(original.Fingerprint);
+    }
+  });
+
+  it('on equal or missing dates keeps the LAST entry in report order, which git log lists oldest', () => {
+    // git log lists newer commits first, so the last entry is the oldest
+    // commit and never a synthetic merge made after it.
+    const original = (blocking as Array<Record<string, unknown>>)[0]!;
+    const merge = { ...original, Commit: 'b'.repeat(40) };
+    const tie = normalizeGitleaks([merge, original], '8.30.1', true).findings;
+    expect(tie).toHaveLength(1);
+    expect(tie[0]!.details.commit).toBe(original.Commit);
+    expect(tie[0]!.details.alsoIn).toEqual(['b'.repeat(40)]);
+
+    const undated = { ...original };
+    delete undated.Date;
+    const undatedMerge = { ...undated, Commit: 'c'.repeat(40) };
+    const missing = normalizeGitleaks([undatedMerge, undated], '8.30.1', true).findings;
+    expect(missing[0]!.details.commit).toBe(original.Commit);
+    expect(missing[0]!.details.alsoIn).toEqual(['c'.repeat(40)]);
+  });
+
+  it('keeps leaks at different places apart', () => {
+    const original = (blocking as Array<Record<string, unknown>>)[0]!;
+    const elsewhere = { ...original, StartLine: 9, Commit: 'c'.repeat(40) };
+    expect(normalizeGitleaks([original, elsewhere], '8.30.1', true).findings).toHaveLength(2);
+  });
+
+  it('marks findings non-blocking when the exit code did not say blocked', () => {
+    expect(normalizeGitleaks(blocking, '8.30.1', false).findings.every((f) => !f.blocking)).toBe(true);
+  });
+
+  it('returns no findings for an empty report', () => {
+    expect(normalizeGitleaks(clean, '8.30.1', false).findings).toEqual([]);
+  });
+
+  it('rejects a report that is not an array', () => {
+    expect(() => normalizeGitleaks({ findings: [] }, '8.30.1', false)).toThrow(NormalizeError);
+  });
+
+  describe('columns are 1-based and an end column is never before the start (audit 2026-10-18 B1)', () => {
+    const entry = (fields: Record<string, unknown>): Record<string, unknown> => ({
+      ...(blocking as Array<Record<string, unknown>>)[0]!,
+      ...fields,
+    });
+    const subjectOf = (fields: Record<string, unknown>): unknown =>
+      normalizeGitleaks([entry(fields)], '8.30.1', true).findings[0]!.subject;
+
+    it('drops the EndColumn 0 gitleaks writes on a private key (captured on a public repository)', () => {
+      const captured = fixture('gitleaks-8.30.1-private-key-endcolumn-zero.json');
+      const f = normalizeGitleaks(captured, '8.30.1', true).findings[0]!;
+      expect(f.subject).toEqual({ kind: 'location', file: 'test/fixtures/ssl/key.pem', line: 1, column: 1 });
+    });
+
+    it('raises a StartColumn 0 to 1', () => {
+      expect(subjectOf({ StartColumn: 0, EndColumn: 5 })).toMatchObject({ column: 1, endColumn: 5 });
+    });
+
+    it('raises a StartLine below 1, or not an integer, to 1 (SARIF startLine has a minimum of 1)', () => {
+      expect(subjectOf({ StartLine: 0, EndLine: 0 })).toMatchObject({ line: 1 });
+      expect(subjectOf({ StartLine: -2, EndLine: -2 })).toMatchObject({ line: 1 });
+      expect(subjectOf({ StartLine: 2.5, EndLine: 2.5 })).toMatchObject({ line: 1 });
+    });
+
+    it('drops an end column before the start column on a single-line finding', () => {
+      expect(subjectOf({ StartColumn: 22, EndColumn: 21 })).not.toHaveProperty('endColumn');
+      expect(subjectOf({ StartColumn: 22, EndColumn: 22 })).toMatchObject({ endColumn: 22 });
+    });
+
+    it('drops a negative or fractional end column', () => {
+      expect(subjectOf({ StartColumn: 1, EndColumn: -3 })).not.toHaveProperty('endColumn');
+      expect(subjectOf({ StartColumn: 1, EndColumn: 4.5 })).not.toHaveProperty('endColumn');
+    });
+
+    it('drops the end column of a finding that spans lines, since the subject has no end line', () => {
+      // A region with no endLine ends on its startLine, so an end column
+      // from a later line would mark the wrong span on the first one.
+      expect(subjectOf({ StartLine: 3, EndLine: 9, StartColumn: 22, EndColumn: 30 })).not.toHaveProperty('endColumn');
+    });
+  });
+
+  it('rejects an entry without a RuleID or a File', () => {
+    expect(() => normalizeGitleaks([{ File: 'a', StartLine: 1 }], '8.30.1', false)).toThrow(NormalizeError);
+    expect(() => normalizeGitleaks([{ RuleID: 'x', StartLine: 1 }], '8.30.1', false)).toThrow(NormalizeError);
+    expect(() => normalizeGitleaks([null], '8.30.1', false)).toThrow(NormalizeError);
+  });
+});
+
+describe('osv-scanner 2.6.0 normalization', () => {
+  const blocking = fixture('osv-scanner-2.6.0-blocking.json');
+  const clean = fixture('osv-scanner-2.6.0-clean.json');
+  type Raw = {
+    results: Array<{
+      source: { path: string };
+      packages: Array<{ package: { name: string; version: string }; vulnerabilities: Array<{ id: string }> }>;
+    }>;
+  };
+
+  it('emits one finding per vulnerability id on a package, keyed by the OSV id', () => {
+    const out = normalizeOsvScanner(blocking, '2.6.0', true);
+    const raw = blocking as Raw;
+    const expectedCount = raw.results.flatMap((r) => r.packages.flatMap((p) => p.vulnerabilities)).length;
+    expect(out.findings.length).toBe(expectedCount);
+    const first = out.findings[0]!;
+    const rawFirst = raw.results[0]!.packages[0]!;
+    expect(first.product).toBe('osv-scanner');
+    expect(first.ruleId).toBe(`osv-scanner/${rawFirst.vulnerabilities[0]!.id}`);
+    expect(first.subject).toEqual({ kind: 'package', name: rawFirst.package.name, manifest: raw.results[0]!.source.path });
+    expect(first.blocking).toBe(true);
+    expect(first.severityIsDerived).toBe(true);
+    expect(['critical', 'high', 'medium', 'low']).toContain(first.severity);
+    expect(first.fingerprint?.stability).toBe('stable');
+    expect(first.details.version).toBe(rawFirst.package.version);
+  });
+
+  it('takes severity from the group max_severity that names the advisory', () => {
+    const out = normalizeOsvScanner(blocking, '2.6.0', true);
+    // GHSA-35jh-r3h4-6jhm sits in the group scored 8.1; GHSA-29mw-wpgm-hmr9 in 5.3.
+    const high = out.findings.find((f) => f.ruleId === 'osv-scanner/GHSA-35jh-r3h4-6jhm')!;
+    expect(high.severity).toBe('high');
+    expect(high.details.cvss).toBe(8.1);
+    const medium = out.findings.find((f) => f.ruleId === 'osv-scanner/GHSA-29mw-wpgm-hmr9')!;
+    expect(medium.severity).toBe('medium');
+  });
+
+  it('carries aliases and the fixed version when the advisory names one', () => {
+    const out = normalizeOsvScanner(blocking, '2.6.0', true);
+    const withFix = out.findings.find((f) => f.details.fixedVersion !== undefined);
+    expect(withFix).toBeDefined();
+    expect(out.findings.find((f) => f.ruleId === 'osv-scanner/GHSA-29mw-wpgm-hmr9')?.details.fixedVersion).toBe('4.17.21');
+    expect(Array.isArray(out.findings[0]!.details.aliases)).toBe(true);
+  });
+
+  it('takes the fixed version from the range the installed version is in, not the first fix listed', () => {
+    // The shape of nanoid's GHSA-28wg-ghj8-5hjv in the osv-scanner 2.6.0
+    // capture that could not be committed (tests/fixtures/README.md): one
+    // advisory, two ranges for the same package.
+    const raw = {
+      results: [
+        {
+          source: { path: 'package-lock.json', type: 'lockfile' },
+          packages: [
+            {
+              package: { name: 'nanoid', version: '5.0.9', ecosystem: 'npm' },
+              groups: [{ ids: ['GHSA-28wg-ghj8-5hjv'], max_severity: '8.2' }],
+              vulnerabilities: [
+                {
+                  id: 'GHSA-28wg-ghj8-5hjv',
+                  affected: [
+                    { package: { name: 'nanoid' }, ranges: [{ events: [{ introduced: '0' }, { fixed: '3.3.16' }] }] },
+                    { package: { name: 'nanoid' }, ranges: [{ events: [{ introduced: '4.0.0' }, { fixed: '5.1.16' }] }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    expect(normalizeOsvScanner(raw, '2.6.0', true).findings[0]!.details.fixedVersion).toBe('5.1.16');
+  });
+
+  it('makes an absolute manifest path relative to the scan root it was given', () => {
+    const out = normalizeOsvScanner(blocking, '2.6.0', true, ['/tmp/conductor-osv-fixture']);
+    expect(out.findings[0]!.subject).toEqual({ kind: 'package', name: 'lodash', manifest: 'package-lock.json' });
+    expect(out.findings[0]!.fingerprint?.value).not.toContain('/tmp/');
+  });
+
+  it('gives no findings for an empty results array', () => {
+    expect(normalizeOsvScanner(clean, '2.6.0', false).findings).toEqual([]);
+  });
+
+  it('rejects output without a results array', () => {
+    expect(() => normalizeOsvScanner({ packages: [] }, '2.6.0', false)).toThrow(NormalizeError);
+  });
+
+  it('maps CVSS scores onto the shared ladder', () => {
+    expect(cvssToSeverity(9.8)).toBe('critical');
+    expect(cvssToSeverity(7.5)).toBe('high');
+    expect(cvssToSeverity(5.0)).toBe('medium');
+    expect(cvssToSeverity(2.1)).toBe('low');
+    expect(cvssToSeverity(null)).toBe('medium');
+  });
+
+  describe('the lockfile fact (issue #72)', () => {
+    it('names the lockfile the umbrella passed and counts zero sources with findings, on a clean scan', () => {
+      const out = normalizeOsvScanner(clean, '2.6.0', false, [], ['pnpm-lock.yaml']);
+      expect(out.run.details.lockfiles).toBe('1 (pnpm-lock.yaml)');
+      expect(out.run.details['sources-with-findings']).toBe(0);
+    });
+
+    it('names the lockfile and counts the sources with findings, on a run that found something', () => {
+      const out = normalizeOsvScanner(blocking, '2.6.0', true, [], ['package-lock.json']);
+      expect(out.run.details.lockfiles).toBe('1 (package-lock.json)');
+      expect(out.run.details['sources-with-findings']).toBe(1);
+    });
+
+    it('names every lockfile passed, not just the first', () => {
+      const out = normalizeOsvScanner(clean, '2.6.0', false, [], [
+        'pnpm-lock.yaml',
+        'apps/api/package-lock.json',
+      ]);
+      expect(out.run.details.lockfiles).toBe('2 (pnpm-lock.yaml, apps/api/package-lock.json)');
+    });
+
+    it('falls back to a bare zero when no lockfile list was given', () => {
+      expect(normalizeOsvScanner(clean, '2.6.0', false).run.details.lockfiles).toBe('0');
+    });
+
+    it('counts every source with findings, not just whether there was one', () => {
+      // Not a committed fixture: tests/fixtures/README.md is explicit that
+      // every file there is a real binary's literal stdout, captured once,
+      // and a hand-written one would only prove the normalizer agrees with
+      // whoever wrote it. A two-lockfile capture was not available, so this
+      // follows the same precedent as the nanoid shape above and builds the
+      // minimal real 2.x shape (two `results[]` entries, each with its own
+      // `source.path` and a finding) in the test itself instead.
+      const raw = {
+        results: [
+          {
+            source: { path: 'package-lock.json', type: 'lockfile' },
+            packages: [
+              {
+                package: { name: 'lodash', version: '4.17.20', ecosystem: 'npm' },
+                vulnerabilities: [{ id: 'GHSA-29mw-wpgm-hmr9' }],
+              },
+            ],
+          },
+          {
+            source: { path: 'web/pnpm-lock.yaml', type: 'lockfile' },
+            packages: [
+              {
+                package: { name: 'axios', version: '0.21.0', ecosystem: 'npm' },
+                vulnerabilities: [{ id: 'GHSA-4w2v-q235-vp99' }],
+              },
+            ],
+          },
+        ],
+      };
+      const out = normalizeOsvScanner(raw, '2.6.0', true, [], ['package-lock.json', 'web/pnpm-lock.yaml']);
+      expect(out.run.details.lockfiles).toBe('2 (package-lock.json, web/pnpm-lock.yaml)');
+      expect(out.run.details['sources-with-findings']).toBe(2);
+      expect(out.findings).toHaveLength(2);
+    });
+  });
+});
+
+// The run-level fact condition (f) of the osv design reads: did any package in
+// the raw output carry a verdict that is not an advisory. Both fixtures are
+// real osv-scanner 2.4.0 captures (tests/fixtures/README.md): exit 1 with
+// zero vulnerabilities, so a normalizer reading only `vulnerabilities` sees
+// nothing there at all.
+describe('osv-scanner output that is a verdict but not an advisory', () => {
+  it('records a non-empty license_violations, from the real 2.4.0 capture', () => {
+    const out = normalizeOsvScanner(fixture('osv-scanner-2.4.0-license-violation.json'), '2.4.0', true);
+    expect(out.findings).toEqual([]);
+    expect(out.otherVerdicts).toEqual(['license_violations (click@8.1.7)']);
+  });
+
+  it('records a deprecated package, which 2.4.0 reports inside the package object', () => {
+    const out = normalizeOsvScanner(fixture('osv-scanner-2.4.0-deprecated.json'), '2.4.0', true);
+    expect(out.otherVerdicts).toEqual(['deprecated (querystring@0.2.1)']);
+  });
+
+  it('fails closed on any other non-empty package-level key it does not map', () => {
+    const raw = {
+      results: [
+        {
+          source: { path: '/r/package-lock.json' },
+          packages: [
+            { package: { name: 'a', version: '1.0.0' }, licenses: ['MIT'], groups: [], vulnerabilities: [] },
+            { package: { name: 'b', version: '2.0.0' }, some_future_verdict: [{ reason: 'x' }] },
+            { package: { name: 'c', version: '3.0.0' }, empty_one: [], empty_two: {}, null_one: null, no: false, blank: '' },
+          ],
+        },
+      ],
+      license_summary: [{ name: 'MIT', count: 1 }],
+      experimental_config: { licenses: { summary: true } },
+    };
+    const out = normalizeOsvScanner(raw, '2.4.0', true);
+    expect(out.otherVerdicts).toEqual(['some_future_verdict (b@2.0.0)']);
+  });
+
+  it('records nothing for an ordinary advisory-only run, whatever sits at the top level or on a result', () => {
+    const out = normalizeOsvScanner(fixture('osv-scanner-2.6.0-blocking.json'), '2.6.0', true);
+    expect(out.findings.length).toBeGreaterThan(0);
+    expect(out.otherVerdicts).toEqual([]);
+    const withTop = normalizeOsvScanner(
+      { results: [{ source: { path: '/r/x', type: 'lockfile', extra: 1 }, packages: [] }], license_summary: [{}] },
+      '2.4.0',
+      false
+    );
+    expect(withTop.otherVerdicts).toEqual([]);
+  });
+});
+
+/**
+ * Issue 103, the umbrella half. intent-guard 1.10.4 keeps status ok with
+ * require-frozen off and no contract and adds a top-level skipReason; a later
+ * release may move that state to status "skipped". Both read the same, and
+ * that one status value is the only loosening at the status check.
+ */
+describe('intent-guard skipReason and status skipped (issue 103)', () => {
+  const SKIPPED = fixture('intent-guard-1.10.4-check-no-contract-skipped.json') as Record<string, unknown>;
+  const REASON = SKIPPED.skipReason as string;
+
+  it('carries a non-empty skipReason on an ok result into the run details, with no finding', () => {
+    const result = normalizeIntentGuard(SKIPPED, '1.10.4');
+    expect(result.findings).toEqual([]);
+    expect(result.run.details.skipReason).toBe(REASON);
+  });
+
+  it('accepts status skipped with a skipReason, and reads it exactly as ok plus skipReason', () => {
+    const asOk = normalizeIntentGuard(SKIPPED, '1.10.4');
+    const asSkipped = normalizeIntentGuard({ ...SKIPPED, status: 'skipped' }, '1.11.0');
+    expect(asSkipped.findings).toEqual([]);
+    expect(asSkipped.run.details.skipReason).toBe(REASON);
+    expect({ ...asSkipped, findings: [] }).toEqual({ ...asOk, findings: [] });
+  });
+
+  it('records no skipReason on an ordinary ok result, or on an empty one', () => {
+    const passing = normalizeIntentGuard(fixture('intent-guard-1.2.1-check-passing.json'), '1.2.1');
+    expect('skipReason' in passing.run.details).toBe(false);
+    const empty = normalizeIntentGuard({ ...SKIPPED, skipReason: '' }, '1.10.4');
+    expect('skipReason' in empty.run.details).toBe(false);
+  });
+
+  it('rejects status skipped that carries a blocking finding', () => {
+    const contradictory = { ...(INTENT_GUARD_BUDGET as Record<string, unknown>), status: 'skipped', skipReason: REASON };
+    expect(() => normalizeIntentGuard(contradictory, '1.11.0')).toThrow(NormalizeError);
+  });
+
+  it('rejects a skipReason on an ok result that carries a blocking finding', () => {
+    const contradictory = { ...(INTENT_GUARD_BUDGET as Record<string, unknown>), status: 'ok', skipReason: REASON };
+    expect(() => normalizeIntentGuard(contradictory, '1.10.4')).toThrow(NormalizeError);
+  });
+
+  it('rejects status skipped with no skipReason, and a skipReason that is not a string', () => {
+    const noReason: Record<string, unknown> = { ...SKIPPED };
+    delete noReason.skipReason;
+    expect(() => normalizeIntentGuard({ ...noReason, status: 'skipped' }, '1.11.0')).toThrow(NormalizeError);
+    expect(() => normalizeIntentGuard({ ...SKIPPED, skipReason: 7 }, '1.10.4')).toThrow(NormalizeError);
+  });
+
+  it('still rejects any other unknown status', () => {
+    expect(() => normalizeIntentGuard({ ...SKIPPED, status: 'frobnicated' }, '1.10.4')).toThrow(NormalizeError);
+    expect(() => normalizeIntentGuard({ ...SKIPPED, status: 'Skipped' }, '1.10.4')).toThrow(NormalizeError);
+  });
+
+  it('keeps a blocked result blocked whatever skipReason says, and does not record it', () => {
+    const blocked = normalizeIntentGuard(
+      { ...(INTENT_GUARD_BUDGET as Record<string, unknown>), skipReason: REASON },
+      '1.10.4'
+    );
+    expect(blocked.findings.some((finding) => finding.blocking)).toBe(true);
+    expect('skipReason' in blocked.run.details).toBe(false);
   });
 });
